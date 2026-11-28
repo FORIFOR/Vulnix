@@ -11,6 +11,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from aegis import ownership
 from aegis.assessment import AssessmentService
 from aegis.lab import set_lab_mode, start_lab
 from aegis.operators import OperatorStore, hash_password, totp_code
@@ -117,6 +118,7 @@ class TestServer(unittest.TestCase):
             self.assertEqual(self._req(self.root + path)[0], 401, path)
         self.assertEqual(self._req(f"{self.root}/auth/me"), (200, {"session": None, "self_registration": False,
                                                                  "real_service_diagnosis": False, "real_site_read_only": True, "google_ownership": False,
+                                                                 "dns_txt_available": ownership.dns_txt_available(),
                                                                  "cloud_inventory_configured": False, "ownership_traffic_mode": "existing",
                                                                  "external_site_traffic_enabled": True,
                                                                  "optional_status_check": False, "development": False}))

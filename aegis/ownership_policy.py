@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .google_ownership import METHOD as GOOGLE_METHOD
-from .ownership import parse_service_target
+from .ownership import dns_txt_available, parse_service_target
 from .tenancy import valid_org_id
 
 METHODS = ("dns_txt", "well_known", GOOGLE_METHOD)
@@ -101,6 +101,8 @@ def for_target(org: str, url: str, now: float) -> dict[str, Policy]:
     for method in METHODS:
         if method not in found and (policy := _self_service(org, url, method, now)):
             found[method] = policy
+    if not dns_txt_available():
+        found.pop("dns_txt", None)       # a check here could only ever fail
     return found
 
 

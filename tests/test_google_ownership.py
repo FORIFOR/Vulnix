@@ -239,8 +239,10 @@ class TestGoogleOwnershipOverHttp(TestPublicReadOnlyRealSites):
         code, body = self.req(a, "/assets/confirm-scope", {"host": "wonder.next-standards.com",
                                                           "confirmed_prohibited": True, "activate_workspace": True})
         self.assertEqual(code, 200, body)
+        review = {"reviewed_asset_id": body["review"]["asset_id"],
+                  "reviewed_authority_generation": body["review"]["authority_generation"]}
         with patch("aegis.assessment.AssessmentService.start", return_value={"ok": True}):
-            self.assertEqual(self.req(a, f"/assessments/{body['snapshot']['id']}/start", {})[0], 200)
+            self.assertEqual(self.req(a, f"/assessments/{body['snapshot']['id']}/start", review)[0], 200)
 
     def test_domain_property_proves_later_registered_subdomains_in_same_org(self):
         a, b = self.signup("alice"), self.signup("bobby")

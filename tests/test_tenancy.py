@@ -3072,8 +3072,13 @@ class TestPublicReadOnlyRealSites(TestTenantIsolationOverHttp):
         self.assertEqual(code, 200, body)
         self.assertTrue(body["snapshot"]["is_external_service"])
         aid = body["snapshot"]["id"]
+        review = {"reviewed_asset_id": body["review"]["asset_id"],
+                  "reviewed_authority_generation": body["review"]["authority_generation"]}
         with patch("aegis.assessment.AssessmentService.start", return_value={"ok": True}) as start:
-            self.assertEqual(self.req(a, f"/assessments/{aid}/start", {})[0], 200)
+            # a real site does not start without naming what was reviewed
+            self.assertEqual(self.req(a, f"/assessments/{aid}/start", {})[0], 409)
+            start.assert_not_called()
+            self.assertEqual(self.req(a, f"/assessments/{aid}/start", review)[0], 200)
         start.assert_called_once()
 
     def test_optional_status_consent_is_explicit_and_tenant_bound(self):
@@ -3176,6 +3181,74 @@ class TestPublicReadOnlyRealSitesReview(TestPublicReadOnlyRealSites):
         return self.req(who, "/assets/confirm-scope", {"host": host, "confirmed_prohibited": True,
                                                       "activate_workspace": True})[1]["snapshot"]["id"]
 
+    def _reviewed(self, who, aid):
+        snap = self.req(who, f"/assessments/{aid}")[1]
+        return {"reviewed_asset_id": snap["asset"]["id"], "reviewed_authority_generation": snap["authority_generation"]}
+
+    def _save(self, who, host):
+        """Prove and save the scope of one site; returns the save response."""
+        self.req(who, "/assets/challenge", {"url": f"https://{host}"})
+        self._verify(who, host)
+        code, body = self.req(who, "/assets/confirm-scope", {"host": host, "confirmed_prohibited": True,
+                                                           "activate_workspace": True})
+        self.assertEqual(code, 200, body)
+        return body
+
+    @staticmethod
+    def _start_body(saved):
+        return {"reviewed_asset_id": saved["review"]["asset_id"],
+                "reviewed_authority_generation": saved["review"]["authority_generation"]}
+
+    def test_the_saved_review_names_the_site_just_saved(self):
+        a = self.signup("alice")
+        saved = self._save(a, "next-standards.com")
+        self.assertEqual(saved["review"]["asset_id"], saved["asset"]["id"])
+        self.assertEqual(saved["review"]["asset_id"], saved["snapshot"]["asset"]["id"])
+
+    def test_a_switch_to_another_site_after_the_save_refuses_the_start(self):
+        a = self.signup("alice")
+        other = self._save(a, "shop.example.com")                    # proven and in scope too
+        saved = self._save(a, "next-standards.com")
+        aid = saved["snapshot"]["id"]
+        # another tab or member opens the other site before this person's start arrives
+        self.assertEqual(self.req(a, "/assets/select", {"id": other["asset"]["id"]})[0], 200)
+        with patch("aegis.assessment.AssessmentService.start") as start:
+            self.assertEqual(self.req(a, f"/assessments/{aid}/start", self._start_body(saved))[0], 409)
+        start.assert_not_called()
+
+    def test_an_authority_change_after_the_save_refuses_the_start(self):
+        a = self.signup("alice")
+        saved = self._save(a, "next-standards.com")
+        aid = saved["snapshot"]["id"]
+        self.req(a, "/assets/confirm-scope", {"host": "next-standards.com", "confirmed_prohibited": True,
+                                              "activate_workspace": True})   # re-saved elsewhere
+        with patch("aegis.assessment.AssessmentService.start") as start:
+            self.assertEqual(self.req(a, f"/assessments/{aid}/start", self._start_body(saved))[0], 409)
+        start.assert_not_called()
+
+    def test_a_site_deleted_after_the_save_is_not_started(self):
+        a = self.signup("alice")
+        saved = self._save(a, "next-standards.com")
+        aid = saved["snapshot"]["id"]
+        self.assertEqual(self.req(a, "/assets/delete", {"id": saved["asset"]["id"]})[0], 200)
+        with patch("aegis.assessment.AssessmentService.start") as start:
+            self.assertNotEqual(self.req(a, f"/assessments/{aid}/start", self._start_body(saved))[0], 200)
+        start.assert_not_called()
+
+    def test_a_review_from_another_organization_starts_nothing(self):
+        a, b = self.signup("alice"), self.signup("bobby")
+        saved = self._save(a, "next-standards.com")
+        b_saved = self._save(b, "next-standards.com")
+        with patch("aegis.assessment.AssessmentService.start") as start:
+            # alice's review presented in bobby's organization, by bobby
+            code = self.req(b, f"/assessments/{b_saved['snapshot']['id']}/start", self._start_body(saved))[0]
+            self.assertEqual(code, 409)
+            # and alice cannot reach bobby's workspace with her own review
+            code = self.req(a, f"/assessments/{b_saved['snapshot']['id']}/start", self._start_body(saved),
+                            org=b["orgs"][0]["id"])[0]
+            self.assertIn(code, (403, 404))
+        start.assert_not_called()
+
     def test_the_run_and_its_controls_stay_open_on_a_proven_site(self):
         a = self.signup("alice")
         aid = self._proven(a)
@@ -3219,9 +3292,10 @@ class TestPublicReadOnlyRealSitesReview(TestPublicReadOnlyRealSites):
         from aegis import server as srvmod
         a = self.signup("alice")
         aid = self._proven(a)
+        review = self._reviewed(a, aid)
         with patch.object(srvmod, "REAL_SITE_RUNS_PER_ORG_PER_HOUR", 1), \
                 patch("aegis.assessment.AssessmentService.restart", return_value={"ok": True}):
-            codes = [self.req(a, f"/assessments/{aid}/restart", {})[0] for _ in range(2)]
+            codes = [self.req(a, f"/assessments/{aid}/restart", review)[0] for _ in range(2)]
         self.assertEqual(codes, [200, 429])
 
     def test_ownership_checks_have_a_platform_cap(self):

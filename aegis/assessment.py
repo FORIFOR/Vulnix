@@ -46,7 +46,7 @@ from .gateway import (LAB_REPRODUCTION_CHECKS, Gateway, State, http_probe_tool,
                       reproduction_probe_tool, status_marker_tool)
 from .lab import get_lab_mode, set_lab_mode
 from .network import EgressGuard, NetworkError, system_resolver
-from .ownership import (HTTP_PROOF_METHODS, OWNERSHIP_METHODS, PROHIBITED_ACTIONS_SUMMARY,
+from .ownership import (DNS_TXT_UNAVAILABLE, HTTP_PROOF_METHODS, OWNERSHIP_METHODS, PROHIBITED_ACTIONS_SUMMARY, dns_txt_available,
                         fetch_proof_file_pinned, meta_tag_matches, proof_file_matches, public_address,
                         challenge_for_host, parse_service_target,
                         verify_ownership_challenge)
@@ -4199,6 +4199,9 @@ class AssessmentService:
             # no lookup or fetch for a name nobody registered here
             if host not in self._real_service_hosts or self._asset_record(host) is None:
                 raise ValueError("先に対象URLを登録して検証トークンを発行してください")
+        if method == "dns_txt" and dns_lookup is None and not dns_txt_available():
+            # refused, not failed: an existing proof or scope is left as it is
+            raise ValueError(DNS_TXT_UNAVAILABLE)
         ch = challenge_for_host(host, self._ownership_secret)
 
         if method == CLOUD_RUN_METHOD:
@@ -4479,6 +4482,11 @@ class AssessmentService:
                 self._reset_workspace_locked()
             else:
                 self._save_state_locked()
+            # What this approver just agreed to, read under the same lock as the save. A
+            # start that presents it acts on exactly this asset and authority, or is refused
+            # (another member may switch the workspace or change authority right after).
+            review = ({"asset_id": target_asset["id"], "authority_generation": self.ledger.generation}
+                      if activate_workspace and self.a.asset.get("id") == target_asset["id"] else None)
 
         return {
             "host": host,
@@ -4487,6 +4495,7 @@ class AssessmentService:
             "l2_auto_approved": False,
             "allow_status_probe": allow_status_probe is True,
             "asset": dict(target_asset),
+            "review": review,
         }
 
     def configure_asset_secrets(

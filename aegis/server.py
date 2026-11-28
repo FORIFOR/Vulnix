@@ -38,7 +38,7 @@ from .diagnosis_ops import OP_PERMISSION, member_permissions, permitted
 from .lab import set_lab_mode, start_lab
 from .operators import (CREDENTIAL_ABORT_EVENT, AuthError, ChangeNotSaved, CredentialStateUnverifiable,
                         LockedOut, MFAChallenge, OperatorStore, credential_history_reader)
-from .ownership import OWNERSHIP_METHODS, parse_service_target
+from .ownership import OWNERSHIP_METHODS, dns_txt_available, parse_service_target
 from .gateway import State
 from .policy import PolicyError
 from .real_software_cve import run_real_software_cve_comparison
@@ -868,6 +868,7 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                 me["external_site_traffic_enabled"] = REAL_SITE_L1_ONLY or REAL_SERVICE_DIAGNOSIS
                 me["real_site_read_only"] = REAL_SITE_L1_ONLY or tenancy is not None
                 me["google_ownership"] = google_ownership.config() is not None
+                me["dns_txt_available"] = dns_txt_available()
                 me["cloud_inventory_configured"] = cloud_inventory.config() is not None
                 me["ownership_traffic_mode"] = _ownership_traffic_mode()
                 me["optional_status_check"] = optional_status_check_configured()
@@ -2320,7 +2321,11 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                 elif p in (base + "/start", base + "/restart"):
                     refusal = None
                     with live_grant_roles(sess, getattr(self, "_bound_org", DEFAULT_ORG)), svc._lock:
-                        if (("reviewed_asset_id" in body or "reviewed_authority_generation" in body)
+                        real_site = svc._in_ownership_flow(svc.a.asset.get("name"))
+                        if real_site and ("reviewed_asset_id" not in body or "reviewed_authority_generation" not in body):
+                            # a real site starts only with the target and authority the person reviewed
+                            refusal = (409, "診断する対象と許可範囲を確認してから開始してください。")
+                        elif (("reviewed_asset_id" in body or "reviewed_authority_generation" in body)
                                 and (body.get("reviewed_asset_id") != svc.a.asset["id"]
                                      or body.get("reviewed_authority_generation") != svc.ledger.generation)):
                             refusal = (409, "対象または診断許可が変更されました。画面を更新し、範囲を確認してください。")
