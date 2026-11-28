@@ -22,6 +22,8 @@ export interface SessionCtx {
   selfRegistration: boolean;
   /** the control plane can prove site ownership through Google Search Console */
   googleOwnership: boolean;
+  /** the server can check a DNS TXT proof (false where no resolver is installed) */
+  dnsTxtAvailable: boolean;
   cloudInventoryConfigured: boolean;
   ownershipTrafficMode: "off" | "approved" | "preapproved" | "existing";
   /** Whether an optional second read-only status check is configured. */
@@ -39,6 +41,7 @@ export const SessionContext = createContext<SessionCtx>({
   multiTenant: false,
   selfRegistration: false,
   googleOwnership: false,
+  dnsTxtAvailable: false,
   cloudInventoryConfigured: false,
   ownershipTrafficMode: "off",
   optionalStatusCheck: false,

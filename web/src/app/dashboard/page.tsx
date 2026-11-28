@@ -5,8 +5,9 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { AssetRegistrationModal } from "@/components/AssetRegistrationModal";
 import { assetProject, ProjectOverview } from "@/components/ProjectOverview";
-import { OwnershipWizard } from "@/components/OwnershipWizard";
+import { endpoint, OwnershipWizard } from "@/components/OwnershipWizard";
 import { RiskScore } from "@/components/findings/RiskScore";
+import { PENDING_URL_KEY, SiteCheckHero } from "@/components/SiteCheckHero";
 import { Card, Pill } from "@/components/ui";
 import { getJSON, postJSON } from "@/lib/api";
 import type { Asset } from "@/lib/types";
@@ -46,6 +47,48 @@ function DashboardInner() {
     && !(plain && !a.assessment_id && !a.challenge));
 
   const [wizardNotice, setWizardNotice] = useState<string | null>(null);
+  const [heroBusy, setHeroBusy] = useState(false);
+  const [heroErr, setHeroErr] = useState<string | null>(null);
+  // a URL typed on the public landing page before signing in: shown, never checked automatically
+  const [pendingUrl] = useState(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      const value = sessionStorage.getItem(PENDING_URL_KEY) ?? "";
+      sessionStorage.removeItem(PENDING_URL_KEY);
+      return value.slice(0, 2048);
+    } catch { return ""; }
+  });
+  // One box for every case: a site already proven and in scope opens its workspace,
+  // one part-way through continues where it stopped, a new one gets its challenge.
+  // Nothing is sent to the site here; the server only records the request.
+  const checkUrl = async (value: string) => {
+    setHeroErr(null);
+    setHeroBusy(true);
+    try {
+      const want = endpoint(value);
+      if (!want) throw new Error("URLを確認してください（例: https://example.com）");
+      const known = assets?.find((a) => a.challenge && a.target_url && endpoint(a.target_url) === want);
+      if (known?.ownership_verified && known.scope_confirmed && known.assessment_id) {
+        await postJSON("/api/assets/select", { id: known.id });
+        router.push(`/assessments/${known.assessment_id}`);
+        return;
+      }
+      let asset = known;
+      if (!asset) {
+        const res = await postJSON<{ asset: Asset; assets: Asset[] }>("/api/assets/challenge",
+          { url: value, ...(project ? { project_label: project } : {}) });
+        setAssets(res.assets);
+        asset = res.assets.find((a) => a.id === res.asset.id) ?? res.asset;
+      }
+      setWizardAsset(asset);
+      setWizardNotice(null);
+      setWizardOpen(true);
+    } catch (e) {
+      setHeroErr((e as Error).message);
+    } finally {
+      setHeroBusy(false);
+    }
+  };
 
   useEffect(() => {
     getJSON<Asset[]>("/api/assets").then((list) => {
@@ -95,11 +138,12 @@ function DashboardInner() {
 
   return (
     <main className="mx-auto max-w-5xl p-4 md:p-8">
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+      <SiteCheckHero onCheck={checkUrl} busy={heroBusy} error={heroErr} initialUrl={pendingUrl} quickDefenseHref={project ? `/quick-defense?project=${encodeURIComponent(project)}` : "/quick-defense"} />
+      <div className="mb-4 mt-10 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold">セキュリティ診断</h1>
+          <h2 className="text-lg font-bold">登録済みのサイト</h2>
           <p className="text-xs text-zinc-500">
-            手元のプロジェクト、または所有するWebサイト・APIを検証できます。
+            所有確認が済んだサイトは、上の欄にURLを入れるか「このサイトを開く」からすぐに診断できます。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -114,10 +158,6 @@ function DashboardInner() {
           >
             隔離ラボを開く
           </button> : <Link href="/assets" className="text-sm underline">登録済みサイト・隔離ラボ</Link>}
-          <Link href="/quick-defense"
-            className="rounded-lg border border-zinc-900 px-3.5 py-2 text-sm font-semibold transition-all hover:-translate-y-0.5 hover:shadow-sm dark:border-white">
-            フォルダを診断する（登録不要）
-          </Link>
           <button
             type="button"
             onClick={() => {
@@ -125,7 +165,7 @@ function DashboardInner() {
               setWizardNotice(null);
               setWizardOpen(true);
             }}
-            className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900"
+            className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
           >
             ＋ サイトを診断する
           </button>

@@ -3,11 +3,12 @@
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { ApiHttpError, getJSON, postJSON } from "@/lib/api";
+import { ApiHttpError, command, getJSON, postJSON } from "@/lib/api";
 import type { Asset, OwnershipChallenge, Snapshot } from "@/lib/types";
 import { assetProject, projectHref } from "./ProjectOverview";
 import { canApprove, useSession } from "@/lib/useSession";
 import { needsOwnershipRefresh as needsRefresh } from "@/lib/polling";
+import { methodSupported, recommendedOwnershipMethod, type OwnershipMethod } from "@/lib/ownershipMethods";
 
 interface Props {
   open: boolean;
@@ -22,7 +23,7 @@ interface Props {
   notice?: string | null;
 }
 
-type Method = "google_search_console" | "dns_txt" | "well_known" | "meta_tag" | "verification_code";
+type Method = OwnershipMethod;
 
 interface OwnershipTraffic {
   status: "not_requested" | "pending" | "approved" | "rejected" | "expired" | "scheduled" | "unavailable";
@@ -67,6 +68,8 @@ interface ScopeResponse {
   asset: Asset;
   assets: Asset[];
   snapshot: Snapshot;
+  /** what was just agreed to, read under the save's own lock; null when not opened */
+  review: { asset_id: string; authority_generation: string } | null;
 }
 
 interface CloudBinding { subject: string | null; configured: boolean; ownership_verified: boolean; scope_confirmed: boolean }
@@ -81,7 +84,7 @@ const FALLBACK_PROHIBITED = [
 
 const STEPS = ["URLを入力", "所有確認", "診断範囲"] as const;
 
-function endpoint(value: string): string | null {
+export function endpoint(value: string): string | null {
   try {
     const url = new URL(value.includes("://") ? value : `https://${value}`);
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return null;
@@ -122,7 +125,7 @@ function CopyRow({ label, value }: { label: string; value: string }) {
 
 export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, initialUrl, projectLabel, knownAssets, notice }: Props) {
   const router = useRouter();
-  const { googleOwnership, ownershipTrafficMode, optionalStatusCheck, externalSiteTrafficEnabled, session } = useSession();
+  const { googleOwnership, dnsTxtAvailable, ownershipTrafficMode, optionalStatusCheck, externalSiteTrafficEnabled, session } = useSession();
   const [cloudOpen, setCloudOpen] = useState(false);
   const resumeAt = initialAsset?.challenge ? (initialAsset.ownership_verified ? 2 : 1) : 0;
   const [step, setStep] = useState(resumeAt);
@@ -130,7 +133,9 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
   const [challenge, setChallenge] = useState<OwnershipChallenge | null>(initialAsset?.challenge ?? null);
   const [targetUrl, setTargetUrl] = useState<string>((initialAsset as { target_url?: string } | undefined)?.target_url ?? "");
   const prohibited = FALLBACK_PROHIBITED;
-  const recommendedMethod: Method = googleOwnership ? "google_search_console" : supportsFileProof(url) ? "well_known" : "dns_txt";
+  const methodEnv = { googleOwnership, fileProof: supportsFileProof(url), dnsTxtAvailable };
+  // nothing checkable: the cards are all disabled, the state still needs a value
+  const recommendedMethod: Method = recommendedOwnershipMethod(methodEnv) ?? "well_known";
   const [method, setMethod] = useState<Method>(recommendedMethod);
   const [proofTraffic, setProofTraffic] = useState<{ key: string; value: OwnershipTraffic } | null>(null);
   const pendingRef = useRef(true);
@@ -165,7 +170,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
   const matchingTraffic = proofTraffic?.key.startsWith(`${proofUrl}:`) ? proofTraffic.value : undefined;
   const availableMethods = matchingTraffic?.available_methods;
   const managed = matchingTraffic?.managed === true;
-  const usable = (id: Method) => availableMethods?.includes(id) && (id !== "google_search_console" || googleOwnership);
+  const usable = (id: Method) => availableMethods?.includes(id) && methodSupported(id, methodEnv);
   // The same preference as outside preapproval, narrowed to the methods allowed now.
   const recommended = preapproved
     ? (usable(recommendedMethod) ? recommendedMethod : METHOD_CARDS.find(({ id }) => usable(id))?.id)
@@ -184,7 +189,8 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
           setProofTraffic({ key: proofKey, value });
           if (preapproved && value.available_methods && !value.managed) {
             const allowed = METHOD_CARDS.map(({ id }) => id).filter(
-              (id) => value.available_methods?.includes(id) && (id !== "google_search_console" || googleOwnership),
+              (id) => value.available_methods?.includes(id)
+                && methodSupported(id, { googleOwnership, fileProof: fileAvailable, dnsTxtAvailable }),
             );
             const preferred = allowed.some((id) => id === recommendedMethod) ? recommendedMethod : allowed[0];
             setMethod((selected) => allowed.some((id) => id === selected) ? selected : preferred ?? selected);
@@ -198,7 +204,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
     // Re-read only while another person's decision or an expiring grant can change the state.
     const timer = window.setInterval(() => { if (pendingRef.current) void read(); }, 5000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [open, step, checkTraffic, preapproved, googleOwnership, recommendedMethod, proofUrl, proofMethod, proofKey, canRegister, trafficTick]);
+  }, [open, step, checkTraffic, preapproved, googleOwnership, fileAvailable, dnsTxtAvailable, recommendedMethod, proofUrl, proofMethod, proofKey, canRegister, trafficTick]);
 
   useEffect(() => {
     if (!open || !cloudAdmin || !cloudHost || !cloudOpen || step !== 1) return;
@@ -350,7 +356,9 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
     setCloudStatus("失効");
   });
 
-  const confirmScope = () =>
+  // `start`: the person agreed to the scope shown above and asked to begin now. The
+  // start is bound to the authority this save created, as the workspace button does.
+  const confirmScope = (start: boolean) =>
     run(async () => {
       const res = await postJSON<ScopeResponse>("/api/assets/confirm-scope", {
         url: url.trim(),
@@ -359,6 +367,18 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
         activate_workspace: true,
       });
       onAssetsChanged(res.assets);
+      // The start names the asset and authority the server recorded with this save; if
+      // anyone switched the site or changed the authority since, the server refuses it.
+      if (start && res.review && res.snapshot.state === "idle") {
+        try {
+          await command(`/api/assessments/${res.snapshot.id}/start`, {
+            reviewed_asset_id: res.review.asset_id,
+            reviewed_authority_generation: res.review.authority_generation,
+          });
+        } catch {
+          // the scope is saved; the workspace shows the start button and the reason
+        }
+      }
       onClose();
       router.push(`/assessments/${res.snapshot.id}`);
     });
@@ -442,12 +462,18 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 {notice}
               </p>
             )}
+            <div className="rounded-xl bg-zinc-50 p-3 text-xs leading-relaxed text-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-200">
+              <p className="font-semibold text-zinc-900 dark:text-zinc-50">なぜ必要？</p>
+              <p>他人のサイトを勝手に診断できないように、あなたがこのサイトの管理者であることを最初に確認します。</p>
+              <p className="mt-1">所有確認では、選んだ方法に必要な通信だけを行います（DNSはドメインの設定を参照し、確認用ファイルはサイトからそのファイルだけを取得します）。
+                所有確認と診断内容への同意が完了するまで、診断は開始しません。</p>
+              <p className="mt-1">下の方法から1つ選び、表示される確認情報をサイトやドメインの設定に追加して「確認する」を押してください。分からない場合は、サイトの管理を担当している人にこの画面を見せてください。</p>
+            </div>
             <fieldset className="space-y-2">
               <legend className="mb-2 font-semibold">所有確認の方法を選ぶ</legend>
               <div className="grid gap-2 sm:grid-cols-3">
                 {METHOD_CARDS.map((option) => {
-                  const notConfigured = option.id === "google_search_console" ? !googleOwnership
-                    : option.id === "well_known" && !fileAvailable;
+                  const notConfigured = !methodSupported(option.id, methodEnv);
                   const unavailable = notConfigured || (preapproved && !managed && !!availableMethods && !availableMethods.includes(option.id));
                   return <label key={option.id} className={`rounded-xl border p-3 ${method === option.id ? "border-zinc-900 bg-zinc-50 dark:border-white dark:bg-zinc-800" : "border-zinc-200 dark:border-zinc-700"}`}>
                     <span className="flex items-center gap-2 font-semibold">
@@ -460,6 +486,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                     {preapproved && !managed && availableMethods && !availableMethods.includes(option.id) && <span className="mt-1 block text-zinc-600 dark:text-zinc-300">この対象では現在利用できません</span>}
                     {option.id === "google_search_console" && notConfigured && <Link className="mt-1 block underline" href="/settings#ownership-google">未設定・設定状況を確認</Link>}
                     {option.id === "well_known" && notConfigured && <span className="mt-1 block">HTTPSの標準ポートが必要です。</span>}
+                    {option.id === "dns_txt" && notConfigured && <span className="mt-1 block">この環境では利用できません。</span>}
                   </label>;
                 })}
               </div>
@@ -486,8 +513,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 <p>この許可で試せる回数に達しました。時間をおいてもう一度申請してください。</p>}
               {permission && !permission.stopped && (managed ? permission.can_request === true :
                 ["not_requested", "expired", "rejected"].includes(permission.status))
-                && (proofMethod !== "google_search_console" || googleOwnership)
-                && (proofMethod === "dns_txt" || proofMethod === "google_search_console" || fileAvailable)
+                && methodSupported(proofMethod, methodEnv)
                 && <button type="button" disabled={busy} onClick={() => changeTraffic("request")} className="rounded-lg border px-3 py-2 font-medium">
                   {managed ? "運営者に確認通信の許可を申請する" : "管理者に所有確認の許可を依頼する"}
                 </button>}
@@ -504,8 +530,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
               所有確認の通信は停止中です。<Link className="underline" href="/settings#ownership-google">設定状況を確認</Link>
             </p>}
             {!cloudOpen && <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" disabled={busy || !proofAllowed || !canRegister || (method === "google_search_console" && !googleOwnership)
-                || (method !== "dns_txt" && method !== "google_search_console" && !fileAvailable)}
+              <button type="button" disabled={busy || !proofAllowed || !canRegister || !methodSupported(method, methodEnv)}
                 onClick={method === "google_search_console" ? viaGoogle : verify}
                 className="rounded-lg bg-zinc-900 px-4 py-2 font-semibold text-white disabled:opacity-50 dark:bg-white dark:text-zinc-900">
                 {busy ? <span className="inline-flex items-center gap-2"><Spinner />確認中…</span>
@@ -520,7 +545,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                   href={`data:text/plain;charset=utf-8,${encodeURIComponent(challenge.well_known_content)}`}>確認用ファイルをダウンロード</a>
               </div>
             )}
-            {method === "dns_txt" && canRegister && ownershipTrafficMode !== "off" && (
+            {method === "dns_txt" && dnsTxtAvailable && canRegister && ownershipTrafficMode !== "off" && (
               <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
                 <p>ドメインの設定でTXTレコードを追加してください。</p>
                 <dl className="space-y-1.5">
@@ -612,6 +637,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 ))}
               </ul>
             </div>
+            <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">最後に、診断で行うことと行わないことを確認してください。診断は公開ページの読み取りだけで、サイトの内容を変えたり、攻撃したりすることはありません。</p>
             {!canConfirmScope && <p role="status" className="text-sm">所有確認は完了しています。診断範囲の確定は、この組織の承認責任者に依頼してください。</p>}
             {trafficBlocked && <p role="status" className="text-sm">実サイトへの通信が停止中です。運用担当者にこの対象の許可範囲と受入環境を確認してください。</p>}
             <label className="flex cursor-pointer items-start gap-2.5 text-xs">
@@ -622,9 +648,12 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
               <input type="checkbox" checked={statusCheckConsent} onChange={(e) => setStatusCheckConsent(e.target.checked)} className="mt-0.5 rounded border-zinc-300" />
               <span>AIが提案した場合、上記の固定パスへの追加の読み取りを最大1回許可します（任意）。</span>
             </label>}
-            <div className="flex justify-end">
-              <button type="button" disabled={busy || trafficBlocked || !canConfirmScope || !confirmed} onClick={confirmScope} className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-semibold text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-white dark:text-zinc-900">
-                {busy ? "保存しています…" : "診断範囲を保存"}
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" disabled={busy || trafficBlocked || !canConfirmScope || !confirmed} onClick={() => confirmScope(false)} className="rounded-lg border border-zinc-300 px-4 py-2 text-xs font-semibold hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800">
+                診断範囲を保存
+              </button>
+              <button type="button" disabled={busy || trafficBlocked || !canConfirmScope || !confirmed} onClick={() => confirmScope(true)} className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-zinc-700 disabled:opacity-50 dark:bg-white dark:text-zinc-900">
+                {busy ? "準備しています…" : "同意して診断を開始"}
               </button>
             </div>
           </div>

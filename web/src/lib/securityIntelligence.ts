@@ -51,7 +51,7 @@ export function aggregate(findings: Finding[], external: boolean, chainValid: bo
   return { rows, severity, evidence, matrix, categories };
 }
 
-export interface FindingFilters { severity?: Severity; evidence?: EvidenceStatus; category?: string; finding?: string }
+export interface FindingFilters { severity?: Severity; evidence?: EvidenceStatus; category?: string; finding?: string; action?: string }
 export function findingQuery(filters: FindingFilters = {}) {
   const params = new URLSearchParams({ tab: "findings" });
   for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);

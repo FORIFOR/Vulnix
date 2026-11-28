@@ -29,7 +29,7 @@ export function WorkspaceHeader({ snap, conn, onUpdate, refetch }: {
   const source = diagnosisSource(snap);
   const { multiTenant } = useSession();
   return (
-    <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white/90 px-4 py-3 backdrop-blur md:px-6 dark:border-zinc-800 dark:bg-zinc-950/90">
+    <header className="z-30 border-b md:sticky md:top-0 border-zinc-200 bg-white/90 px-4 py-3 backdrop-blur md:px-6 dark:border-zinc-800 dark:bg-zinc-950/90">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">

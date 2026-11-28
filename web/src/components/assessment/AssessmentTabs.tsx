@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { RunHistoryCard } from "./RunHistoryCard";
-import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import { getJSON, postJSON } from "@/lib/api";
 import { fmtTime } from "@/lib/labels";
 import type { Snapshot } from "@/lib/types";
@@ -22,7 +22,10 @@ import { RealServicePanel } from "./RealServicePanel";
 import { ReasoningTrace } from "./ReasoningTrace";
 import { EvidenceOverview, EVIDENCE_STATES } from "./EvidenceOverview";
 import { SecurityIntelligence } from "./SecurityIntelligence";
+import { ResultFlow } from "./ResultFlow";
+import { RunProgress } from "./RunProgress";
 import { aggregate, filterFindings } from "@/lib/securityIntelligence";
+import { ACTIONS, findingAction } from "@/lib/resultFlow";
 
 const TABS = [
   { key: "assessment", label: "診断" },
@@ -46,6 +49,16 @@ export function AssessmentTabs({ id }: { id: string }) {
   const [labBusy, setLabBusy] = useState(false);
   const [cardBusy, setCardBusy] = useState(false);
   const [labErr, setLabErr] = useState<string | null>(null);
+  const router = useRouter();
+  const seenState = useRef<string | null>(null);
+  const state = snap?.state ?? null;
+  useEffect(() => {
+    // a run watched to the end on this screen: show its results without another click
+    if (seenState.current === "running" && state === "completed" && tab === "assessment") {
+      router.replace("?tab=findings", { scroll: false });
+    }
+    seenState.current = state;
+  }, [state, tab, router]);
 
   if (!snap) {
     return (
@@ -55,8 +68,9 @@ export function AssessmentTabs({ id }: { id: string }) {
     );
   }
   const intelligence = aggregate(snap.findings, Boolean(snap.is_external_service), chainValid, audit.map(({ hash }) => hash));
-  const filtered = filterFindings(intelligence.rows, params);
-  const hasFilter = ["evidence", "severity", "category", "finding"].some((key) => params.has(key));
+  const action = ACTIONS.find((key) => key === params.get("action"));
+  const filtered = filterFindings(intelligence.rows, params).filter((row) => !action || findingAction(row) === action);
+  const hasFilter = ["evidence", "severity", "category", "finding", "action"].some((key) => params.has(key));
   const findings = filtered.sort(
     (a, b) => Number(a.demo_fixture) - Number(b.demo_fixture) || SEV_ORDER[a.severity] - SEV_ORDER[b.severity],
   );
@@ -174,6 +188,8 @@ export function AssessmentTabs({ id }: { id: string }) {
           </div>
         )}
 
+        <RunProgress snap={snap} />
+        {tab === "findings" && <div className="mb-4"><ResultFlow rows={intelligence.rows} assessmentId={snap.id} state={snap.state} /></div>}
         {snap.is_external_service && <RealServicePanel snap={snap} onUpdate={setSnap} />}
 
         {tab !== "intelligence" && <EvidenceOverview snap={{ ...snap, evidence_summary: intelligence.evidence }} selected={tab === "findings" ? evidenceFilter : "all"} />}

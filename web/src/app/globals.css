@@ -7,3 +7,12 @@
 :root { color-scheme: light dark; }
 body { @apply bg-zinc-50 text-zinc-900 antialiased; }
 .dark body { @apply bg-zinc-950 text-zinc-100; }
+
+/* Entrance and progress motion: short, and off when the reader asks for less motion */
+@keyframes vx-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes vx-sheen { from { background-position: -200% 0; } to { background-position: 200% 0; } }
+.vx-rise { animation: vx-rise 280ms cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.vx-progress { background-image: linear-gradient(90deg, transparent 0, rgb(255 255 255 / 0.35) 50%, transparent 100%); background-size: 200% 100%; animation: vx-sheen 1.6s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .vx-rise, .vx-progress { animation: none; }
+}
