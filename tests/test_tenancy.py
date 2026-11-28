@@ -36,6 +36,12 @@ def _free_port() -> int:
 LAB_PORT = _free_port()
 
 
+
+# These tests check ownership policy with DNS TXT, so they run as on a host that
+# has a TXT resolver. Where none exists DNS TXT is withheld on purpose; that is
+# covered in tests/test_dns_txt_availability.py.
+WITH_RESOLVER = patch("aegis.ownership.shutil.which", new=lambda name: f"/usr/bin/{name}")
+
 class TestOrgStore(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -192,6 +198,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
         self.assertFalse(grouped["assessment_id"])
         self.assertNotEqual(self.req(alice, "/assets/select", {"id": aid}, org)[0], 200)
 
+    @WITH_RESOLVER
     def test_ownership_traffic_approval_is_bound_to_org_target_method_and_requester(self):
         runner, outsider = self.signup("proofrunner"), self.signup("proofoutsider")
         admin = self.login("padmin", "padmin-pw-1")
@@ -235,6 +242,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
             self.assertEqual(self.req(runner, "/assets/verify-ownership", request, DEFAULT_ORG)[0], 403)
             check.assert_called_once()
 
+    @WITH_RESOLVER
     def test_mixed_ownership_modes_do_not_change_other_orgs_or_grant_diagnosis(self):
         owner = self.signup("mixedowner")
         personal = owner["orgs"][0]["id"]
@@ -274,6 +282,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
             with patch.dict(os.environ, {"VULNIX_PERSONAL_OWNERSHIP_ORGS": f"{personal},default"}):
                 self.assertEqual(self.req(owner, "/auth/me", org=personal)[1]["ownership_traffic_mode"], "approved")
 
+    @WITH_RESOLVER
     def test_personal_ownership_requests_require_a_live_platform_operator(self):
         owner = self.signup("requestowner")
         stranger = self.signup("requeststranger")
@@ -316,6 +325,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
             self.assertEqual(self.req(owner, "/assets/verify-ownership", proof, org)[0], 403)
             verifier.assert_called_once()
 
+    @WITH_RESOLVER
     def test_personal_ownership_policy_is_limited_and_revocable(self):
         alice, outsider = self.signup("personalalice"), self.signup("personaloutsider")
         org = alice["orgs"][0]["id"]
@@ -356,6 +366,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
             self.assertEqual(check.call_count, 2)
             self.assertFalse(self.req(alice, endpoint, {**request, "action": "status"}, org)[1]["can_verify"])
 
+    @WITH_RESOLVER
     def test_personal_self_service_ownership_needs_no_operator_file_or_second_person(self):
         owner = self.signup("selfserveowner")
         outsider = self.signup("selfserveoutsider")
@@ -403,6 +414,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
                 "aegis.server", REAL_SERVICE_DIAGNOSIS=False, REAL_SITE_L1_ONLY=False):
             self.assertFalse(self.req(owner, endpoint, {**proof, "action": "status"}, personal)[1]["can_verify"])
 
+    @WITH_RESOLVER
     def test_self_service_limits_targets_per_org_and_attempts_per_account_across_orgs(self):
         owner = self.signup("selflimitowner")
         first = owner["orgs"][0]["id"]

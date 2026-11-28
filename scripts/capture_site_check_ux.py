@@ -111,7 +111,7 @@ def repeat_visit_before(page, rec: Recorder, base: str) -> None:
 
 def first_visit_after(page, rec: Recorder, target: str, dns) -> None:
     rec.shot("home")
-    rec.act("enter_url", lambda: page.get_by_label("診断するサイトのURL").first.fill(target))
+    rec.act("enter_url", lambda: page.get_by_label("チェックするサイトのURL").fill(target))
     with page.expect_response(lambda r: r.url.endswith("/api/assets/challenge")) as issued:
         rec.act("check", lambda: page.get_by_role("button", name="セキュリティをチェックする").click())
     dns[0] = issued.value.json()["challenge"]["dns_txt_value"]
@@ -143,9 +143,9 @@ def first_visit_after(page, rec: Recorder, target: str, dns) -> None:
 
 def repeat_visit_after(page, rec: Recorder, base: str, target: str) -> None:
     page.goto(base + "/dashboard")
-    page.get_by_label("診断するサイトのURL").first.wait_for()
+    page.get_by_label("チェックするサイトのURL").wait_for()
     rec.shot("home-registered")
-    rec.act("enter_url", lambda: page.get_by_label("診断するサイトのURL").first.fill(target))
+    rec.act("enter_url", lambda: page.get_by_label("チェックするサイトのURL").fill(target))
     rec.act("check", lambda: page.get_by_role("button", name="セキュリティをチェックする").click())
     page.wait_for_url("**/assessments/**")
     rec.act("restart", lambda: page.get_by_role("button", name="↻ 再診断を実行").click())

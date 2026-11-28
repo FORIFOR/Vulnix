@@ -23,7 +23,7 @@ export function SiteCheckHero({ onCheck, initialUrl = "", quickDefenseHref = "/q
       </p>
       <form className="relative mx-auto mt-7 flex max-w-2xl flex-col gap-2 sm:flex-row"
         onSubmit={(e) => { e.preventDefault(); if (url.trim()) onCheck(url.trim()); }}>
-        <label htmlFor="hero-url" className="sr-only">診断するサイトのURL</label>
+        <label htmlFor="hero-url" className="sr-only">チェックするサイトのURL</label>
         <input id="hero-url" type="text" inputMode="url" autoComplete="url" value={url} onChange={(e) => setUrl(e.target.value)}
           placeholder="https://example.com" required
           className="min-w-0 flex-1 rounded-xl border border-zinc-300 bg-white px-4 py-3.5 text-base shadow-sm outline-none transition focus:border-zinc-900 focus:ring-4 focus:ring-zinc-900/10 dark:border-zinc-700 dark:bg-zinc-950 dark:focus:border-white dark:focus:ring-white/10" />
