@@ -462,13 +462,13 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 {notice}
               </p>
             )}
-            <div className="rounded-xl bg-zinc-50 p-3 text-xs leading-relaxed text-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-200">
-              <p className="font-semibold text-zinc-900 dark:text-zinc-50">なぜ必要？</p>
-              <p>他人のサイトを勝手に診断できないように、あなたがこのサイトの管理者であることを最初に確認します。</p>
+            <details className="rounded-xl bg-zinc-50 px-3 py-2 text-xs leading-relaxed text-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-200">
+              <summary className="cursor-pointer font-semibold text-zinc-900 dark:text-zinc-50">なぜ必要？ — 所有確認と同意が終わるまで、診断は始まりません</summary>
+              <p className="mt-1">他人のサイトを勝手に診断できないように、あなたがこのサイトの管理者であることを最初に確認します。</p>
               <p className="mt-1">所有確認では、選んだ方法に必要な通信だけを行います（DNSはドメインの設定を参照し、確認用ファイルはサイトからそのファイルだけを取得します）。
                 所有確認と診断内容への同意が完了するまで、診断は開始しません。</p>
               <p className="mt-1">下の方法から1つ選び、表示される確認情報をサイトやドメインの設定に追加して「確認する」を押してください。分からない場合は、サイトの管理を担当している人にこの画面を見せてください。</p>
-            </div>
+            </details>
             <fieldset className="space-y-2">
               <legend className="mb-2 font-semibold">所有確認の方法を選ぶ</legend>
               <div className="grid gap-2 sm:grid-cols-3">
