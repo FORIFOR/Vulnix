@@ -17,6 +17,7 @@ from html.parser import HTMLParser
 import ipaddress
 import ssl
 import re
+import shutil
 import socket
 import subprocess
 import time
@@ -163,6 +164,18 @@ def default_dns_txt_lookup(txt_domain: str) -> list[str]:
         return [proc.stdout] if proc.returncode == 0 else []
     except Exception:
         return []
+
+
+_SYSTEM_DNS_TXT_LOOKUP = default_dns_txt_lookup
+DNS_TXT_UNAVAILABLE = ("この環境では DNS TXT による所有確認を利用できません。"
+                       "検証ファイルなど別の方法を選んでください")
+
+
+def dns_txt_available() -> bool:
+    """True when a TXT lookup can actually run here: the system resolver tool is
+    installed, or a resolver was put in place of it. Without one a check could only
+    say "token not found", which reads like a failed proof."""
+    return default_dns_txt_lookup is not _SYSTEM_DNS_TXT_LOOKUP or shutil.which("nslookup") is not None
 
 
 # Address ranges that `ipaddress.is_global` accepts but that carry an embedded

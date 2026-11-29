@@ -7,6 +7,7 @@ import type { Snapshot } from "@/lib/types";
 import { useSession } from "@/lib/useSession";
 import { assetProject, projectHref } from "../ProjectOverview";
 import { HelpPopover } from "../learning/HelpPopover";
+import { diagnosisSource } from "@/lib/diagnosisSource";
 
 export function ExecutionControls({ snap, onUpdate, refetch }: {
   snap: Snapshot;
@@ -44,10 +45,23 @@ export function ExecutionControls({ snap, onUpdate, refetch }: {
   return (
     <div className="flex flex-wrap items-center gap-2">
       {snap.is_external_service && !live && (
-        <div aria-label="診断内容と許可範囲" className="w-full rounded-lg border border-zinc-200 p-2 text-xs dark:border-zinc-800">
-          <p className="font-semibold">診断内容と許可範囲</p>
-          <p className="break-all">{snap.target_url ?? snap.asset.name}</p>
+        // open before the first run (it is what the start button agrees to); folded once
+        // there are results, which matter more than the permit details
+        <details key={snap.state === "idle" ? "review" : "done"} open={snap.state === "idle"} aria-label="診断方法と確認範囲"
+          className="group w-full rounded-lg border border-zinc-200 px-2 py-1.5 text-xs dark:border-zinc-800">
+          <summary className="cursor-pointer">
+            <span className="font-semibold">診断方法と確認範囲</span>
+            <span className="ml-2 break-all text-zinc-600 group-open:hidden dark:text-zinc-400">
+              <span className="hidden sm:inline">{snap.target_url ?? snap.asset.name} ・ </span>公開ページの読み取りのみ
+              {snap.authorization.status === "authorized" && snap.authorization.not_after > 0 &&
+                ` ・ 期限 ${new Date(snap.authorization.not_after * 1000).toLocaleDateString("ja-JP")}`}
+            </span>
+          </summary>
           <dl className="mt-1 space-y-1">
+            <div><dt className="inline font-semibold">対象</dt><dd className="ml-2 inline break-all">{snap.target_url ?? snap.asset.name}</dd></div>
+            {/* method, the engine that made the plan, and whether AI added checks: never dropped */}
+            <div><dt className="inline font-semibold">診断方法</dt><dd className="ml-2 inline">{diagnosisSource(snap).plan}
+              <span className="ml-2 text-zinc-600 dark:text-zinc-400">{diagnosisSource(snap).explanation}</span></dd></div>
             <div><dt className="inline font-semibold">開始すると確認すること</dt><dd className="ml-2 inline">許可された公開ページの読み取り、HTTPS、セキュリティ設定、Cookieの属性、公開情報から分かるCVE候補</dd></div>
             {snap.optional_status_scope && <div><dt className="inline font-semibold">条件付きの追加確認</dt><dd className="ml-2 inline">許可済みのApache状態ページを、初回応答と実行条件がそろったときに最大1回読み取ります。</dd></div>}
             <div><dt className="inline font-semibold">この診断で未確認となること</dt><dd className="ml-2 inline">認証後の権限、組織分離、実行時のAI権限、依存関係。実サービスへの侵入の実証は行いません。</dd></div>
@@ -59,7 +73,7 @@ export function ExecutionControls({ snap, onUpdate, refetch }: {
           {snap.authorization.status === "authorized" && snap.authorization.not_after > 0 && <p>
             許可の期限 {new Date(snap.authorization.not_after * 1000).toLocaleString("ja-JP")}
           </p>}
-        </div>
+        </details>
       )}
       {snap.state === "idle" && (
         <button disabled={!canStart} onClick={() => run("/start")}

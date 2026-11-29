@@ -8,6 +8,7 @@ import { FindingLearningCard } from "@/components/findings/FindingLearningCard";
 import { CookieCheckList } from "@/components/findings/CookieCheckList";
 import { EvidencePanel } from "@/components/findings/EvidencePanel";
 import { RemediationPanel } from "@/components/findings/RemediationPanel";
+import { FixGuidePanel } from "@/components/findings/FixGuidePanel";
 import { HelpPopover } from "@/components/learning/HelpPopover";
 import { Card, FixtureBadge, Pill, SeverityBadge, VerdictBadge } from "@/components/ui";
 import { postJSON } from "@/lib/api";
@@ -70,22 +71,17 @@ function Detail() {
 
       <FindingLearningCard finding={f} localLab={snap.demo} busy={busy} />
 
-      <ReasoningTrace
-        snap={snap}
-        audit={audit}
-        chainValid={chainValid}
-        externalBusy={busy}
-        compact
-      />
+      <Card>
+        <h2 className="mb-2 text-sm font-semibold">どう直すか</h2>
+        <RemediationPanel r={f.remediation} />
+      </Card>
+
+      {f.evidence_status !== "candidate" && <FixGuidePanel finding={f} host={snap.asset.name} />}
 
       <Card>
-        <h2 className="mb-1 text-sm font-semibold">何が危険か</h2>
-        <p className="text-sm">{f.summary}</p>
-        {f.impact && (
-          <p className="mt-2 text-sm text-zinc-700 dark:text-zinc-300">
-            <span className="font-semibold">起こり得る影響：</span>{f.impact}
-          </p>
-        )}
+        <h2 className="mb-1 text-sm font-semibold">確認できたこと</h2>
+        {/* the summary card above already gives the weakness and its impact */}
+        {!f.impact && f.evidence_status !== "candidate" && <p className="text-sm">{f.summary}</p>}
         {f.cookie_checks && f.cookie_checks.length > 0 && <CookieCheckList checks={f.cookie_checks} />}
         {f.what_was_established && (f.evidence_status === "detected" || f.evidence_status === "proven") && (
           <p className={`mt-2 rounded-lg p-2 text-sm ${f.evidence_status === "proven" ? "bg-red-50 dark:bg-red-950/30" : "bg-sky-50 dark:bg-sky-950/30"}`}>
@@ -99,6 +95,9 @@ function Detail() {
         )}
       </Card>
 
+      <details className="rounded-xl border border-zinc-200 px-4 py-3 dark:border-zinc-800">
+        <summary className="cursor-pointer text-sm font-semibold">技術的な詳細（検出の理由・検査の記録）</summary>
+        <div className="mt-3 space-y-4">
       <Card>
         <h2 className="mb-1 text-sm font-semibold">{reason.heading}</h2>
         <p className="text-sm">{reason.text}</p>
@@ -111,10 +110,16 @@ function Detail() {
         </dl>
       </Card>
 
-      <Card>
-        <h2 className="mb-2 text-sm font-semibold">どう直すか</h2>
-        <RemediationPanel r={f.remediation} />
-      </Card>
+      <ReasoningTrace
+        snap={snap}
+        audit={audit}
+        chainValid={chainValid}
+        externalBusy={busy}
+        compact
+      />
+
+        </div>
+      </details>
 
       <Card>
         <h2 className="mb-2 text-sm font-semibold">証拠</h2>

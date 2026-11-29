@@ -2,16 +2,19 @@
 
 import { useEffect, useRef } from "react";
 import { init, use as registerCharts, type EChartsCoreOption } from "echarts/core";
-import { GraphChart, HeatmapChart, LineChart, PieChart, ScatterChart, TreemapChart } from "echarts/charts";
+import { GraphChart, HeatmapChart, LineChart, PieChart, SankeyChart, ScatterChart, TreemapChart } from "echarts/charts";
 import { GridComponent, TooltipComponent, VisualMapComponent } from "echarts/components";
 import { SVGRenderer } from "echarts/renderers";
 
-registerCharts([GraphChart, HeatmapChart, LineChart, PieChart, ScatterChart, TreemapChart, GridComponent, TooltipComponent, VisualMapComponent, SVGRenderer]);
+registerCharts([GraphChart, HeatmapChart, LineChart, PieChart, SankeyChart, ScatterChart, TreemapChart, GridComponent, TooltipComponent, VisualMapComponent, SVGRenderer]);
 
-export function IntelligenceChart({ option, onSelect, label }: {
+export function IntelligenceChart({ option, onSelect, onItem, label, className = "h-60" }: {
   option: EChartsCoreOption;
   onSelect?: (index: number, name: string) => void;
+  /** the clicked item: a node or an edge (sankey, graph) */
+  onItem?: (item: { dataType?: string; dataIndex?: number; name?: string }) => void;
   label: string;
+  className?: string;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const chart = useRef<ReturnType<typeof init> | null>(null);
@@ -62,5 +65,12 @@ export function IntelligenceChart({ option, onSelect, label }: {
     return () => { instance.off("click", click); };
   }, [onSelect]);
 
-  return <div ref={host} className="h-60 w-full min-w-0 overflow-hidden" role="img" aria-label={label} />;
+  useEffect(() => {
+    const instance = chart.current;
+    if (!instance || !onItem) return;
+    instance.on("click", onItem);
+    return () => { instance.off("click", onItem); };
+  }, [onItem]);
+
+  return <div ref={host} className={`${className} w-full min-w-0 overflow-hidden`} role="img" aria-label={label} />;
 }

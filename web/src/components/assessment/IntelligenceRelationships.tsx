@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import type { EChartsCoreOption } from "echarts/core";
 import { EVIDENCE_LABEL, SEVERITIES, findingQuery, type FindingFilters, type aggregate } from "@/lib/securityIntelligence";
+import { SEVERITY_LABEL } from "@/lib/resultFlow";
 import type { AuditEntry, Finding, PhaseStatus, RunHistoryEntry, Snapshot } from "@/lib/types";
 import type { Archive } from "@/lib/useIntelligenceArchive";
 import { fmtTime } from "@/lib/labels";
@@ -107,7 +108,7 @@ export function IntelligenceRelationships({ snap, data, chainValid, audit, archi
   const evidence = graphEvidence(auditedRows, hashes, evidencePage);
   const landscape = SEVERITIES.flatMap((severity, y) => (["detected", "proven"] as const).flatMap((state, x) => {
     const count = data.rows.filter((f) => f.severity === severity && f.evidence_status === state && f.evidence.some((ev) => audited(ev, hashes))).length;
-    return count ? [{ name: `${severity.toUpperCase()}・${EVIDENCE_LABEL[state]} ${count}件`, value: [x, y, count],
+    return count ? [{ name: `${SEVERITY_LABEL[severity]}・${EVIDENCE_LABEL[state]} ${count}件`, value: [x, y, count],
       itemStyle: { color: colors[y] }, filter: { severity, evidence: state } }] : [];
   }));
   const rows = Array.from(new Map((archive?.runs ?? []).filter((r) =>
@@ -115,7 +116,7 @@ export function IntelligenceRelationships({ snap, data, chainValid, audit, archi
   const heatPage = Math.min(riskPage, pageLimit(rows.length));
   const heatRows = rows.slice(heatPage * PAGE_SIZE, (heatPage + 1) * PAGE_SIZE);
   const heatCells = heatRows.flatMap((row, y) => SEVERITIES.map((severity, x) => ({
-    name: `${row.asset}・${severity.toUpperCase()}`, value: [x, y, row.severity![severity]],
+    name: `${row.asset}・${SEVERITY_LABEL[severity]}`, value: [x, y, row.severity![severity]],
     itemStyle: { color: row.severity![severity] ? colors[x] : "#e4e4e7" },
     label: { color: row.severity![severity] && x < 2 ? "#fff" : "#18181b" }, asset: row.asset_id!, severity,
   })));
@@ -156,7 +157,7 @@ export function IntelligenceRelationships({ snap, data, chainValid, audit, archi
           <tbody>
             <tr><th scope="row" className="py-2 font-medium">リスクスコア</th><td>{previous.score}/100</td><td>{latest.score}/100</td></tr>
             {SEVERITIES.map((severity) => <tr key={severity} className="border-t border-zinc-200 dark:border-zinc-700">
-              <th scope="row" className="py-1 font-medium">{severity.toUpperCase()}</th>
+              <th scope="row" className="py-1 font-medium">{SEVERITY_LABEL[severity]}</th>
               <td>{previous.severity![severity]}</td><td>{latest.severity![severity]}</td>
             </tr>)}
           </tbody>
@@ -168,7 +169,7 @@ export function IntelligenceRelationships({ snap, data, chainValid, audit, archi
       {heatRows.length ? <>
         <Chart label="資産別の重大度ヒートマップ" option={{
           grid: { left: 86, right: 9, top: 12, bottom: 32 }, tooltip: { formatter: "{b}" },
-          xAxis: { ...axis, type: "category", data: SEVERITIES.map((s) => s.toUpperCase()), axisLabel: { fontSize: 9, interval: 0 } },
+          xAxis: { ...axis, type: "category", data: SEVERITIES.map((s) => SEVERITY_LABEL[s]), axisLabel: { fontSize: 9, interval: 0 } },
           yAxis: { ...axis, type: "category", inverse: true, data: heatRows.map((r) => r.asset),
             axisLabel: { width: 72, overflow: "truncate", fontSize: 9 } },
           visualMap: { show: false, dimension: 2, min: 0, max: Math.max(1, ...heatCells.map((c) => c.value[2])) },
@@ -191,7 +192,7 @@ export function IntelligenceRelationships({ snap, data, chainValid, audit, archi
         <Chart label="悪用の根拠と所見の重大度の散布図" option={{
           grid: { left: 60, right: 22, top: 17, bottom: 38 },
           xAxis: { ...axis, type: "category", data: ["検出・未実証", "実証済み"] },
-          yAxis: { ...axis, type: "category", inverse: true, data: SEVERITIES.map((s) => s.toUpperCase()) },
+          yAxis: { ...axis, type: "category", inverse: true, data: SEVERITIES.map((s) => SEVERITY_LABEL[s]) },
           tooltip: { formatter: "{b}" },
           series: [{ type: "scatter", data: landscape, symbolSize: (p: number[]) => Math.min(22, 9 + p[2] * 2) }],
         }} onSelect={(i) => select(landscape[i]?.filter)} />

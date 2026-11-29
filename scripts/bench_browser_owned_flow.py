@@ -278,7 +278,7 @@ def main() -> None:
                             page.get_by_role("button", name="診断範囲を保存", exact=True).click()
                             actions.append("save_scope")
                             page.wait_for_url("**/assessments/scan_001")
-                            page.get_by_text("診断内容と許可範囲", exact=True).wait_for()
+                            page.get_by_text("診断方法と確認範囲", exact=True).wait_for()
                             assert site.seen == [], "saving scope unexpectedly contacted the target"
                             started = time.monotonic()
                             run_entered, run_release = threading.Event(), threading.Event()
@@ -376,6 +376,11 @@ def main() -> None:
                                            for f in snap["findings"])
                             plan = snap["artex_plan"]["plan"]
                             assert plan["engine"]["kind"] == ("artex-binary" if real_bin else "unverified")
+                            # the plan's provenance sits in the scope details once the run has finished
+                            page.get_by_text("診断方法と確認範囲", exact=True).first.click()
+                            # folded, not removed: the method, the checked scope and what was not checked
+                            for text in ("診断方法", "開始すると確認すること", "この診断で未確認となること"):
+                                page.get_by_label("診断方法と確認範囲").get_by_text(text, exact=True).first.wait_for()
                             fallback_label = page.get_by_text("AIによる追加検査は未実施", exact=False)
                             source_label = page.get_by_text(
                                 "ARTEXで作成した計画" if real_bin else "検証用プランナーの計画", exact=False)

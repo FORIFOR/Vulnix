@@ -2,8 +2,8 @@
 
 import Link from "next/link";
 import { RunHistoryCard } from "./RunHistoryCard";
-import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import { getJSON, postJSON } from "@/lib/api";
 import { fmtTime } from "@/lib/labels";
 import type { Snapshot } from "@/lib/types";
@@ -22,7 +22,11 @@ import { RealServicePanel } from "./RealServicePanel";
 import { ReasoningTrace } from "./ReasoningTrace";
 import { EvidenceOverview, EVIDENCE_STATES } from "./EvidenceOverview";
 import { SecurityIntelligence } from "./SecurityIntelligence";
+import { ResultFlow } from "./ResultFlow";
+import { RecheckDiffCard } from "./RecheckDiffCard";
+import { RunProgress } from "./RunProgress";
 import { aggregate, filterFindings } from "@/lib/securityIntelligence";
+import { ACTIONS, findingAction } from "@/lib/resultFlow";
 
 const TABS = [
   { key: "assessment", label: "診断" },
@@ -46,6 +50,16 @@ export function AssessmentTabs({ id }: { id: string }) {
   const [labBusy, setLabBusy] = useState(false);
   const [cardBusy, setCardBusy] = useState(false);
   const [labErr, setLabErr] = useState<string | null>(null);
+  const router = useRouter();
+  const seenState = useRef<string | null>(null);
+  const state = snap?.state ?? null;
+  useEffect(() => {
+    // a run watched to the end on this screen: show its results without another click
+    if (seenState.current === "running" && state === "completed" && tab === "assessment") {
+      router.replace("?tab=findings", { scroll: false });
+    }
+    seenState.current = state;
+  }, [state, tab, router]);
 
   if (!snap) {
     return (
@@ -55,8 +69,9 @@ export function AssessmentTabs({ id }: { id: string }) {
     );
   }
   const intelligence = aggregate(snap.findings, Boolean(snap.is_external_service), chainValid, audit.map(({ hash }) => hash));
-  const filtered = filterFindings(intelligence.rows, params);
-  const hasFilter = ["evidence", "severity", "category", "finding"].some((key) => params.has(key));
+  const action = ACTIONS.find((key) => key === params.get("action"));
+  const filtered = filterFindings(intelligence.rows, params).filter((row) => !action || findingAction(row) === action);
+  const hasFilter = ["evidence", "severity", "category", "finding", "action"].some((key) => params.has(key));
   const findings = filtered.sort(
     (a, b) => Number(a.demo_fixture) - Number(b.demo_fixture) || SEV_ORDER[a.severity] - SEV_ORDER[b.severity],
   );
@@ -174,9 +189,14 @@ export function AssessmentTabs({ id }: { id: string }) {
           </div>
         )}
 
+        <RunProgress snap={snap} />
+        {tab === "findings" && snap.state === "completed" && snap.run_history && snap.run_history.length > 1 &&
+          <RecheckDiffCard runs={snap.run_history} findings={snap.findings} assessmentId={snap.id} />}
+        {tab === "findings" && <div className="mb-4"><ResultFlow rows={intelligence.rows} assessmentId={snap.id} state={snap.state}
+          target={snap.target_url ?? snap.asset.name} external={Boolean(snap.is_external_service)} /></div>}
         {snap.is_external_service && <RealServicePanel snap={snap} onUpdate={setSnap} />}
 
-        {tab !== "intelligence" && <EvidenceOverview snap={{ ...snap, evidence_summary: intelligence.evidence }} selected={tab === "findings" ? evidenceFilter : "all"} />}
+        {tab !== "intelligence" && !(tab === "assessment" && (snap.state === "running" || snap.state === "paused")) && <EvidenceOverview snap={{ ...snap, evidence_summary: intelligence.evidence }} selected={tab === "findings" ? evidenceFilter : "all"} />}
         {tab === "intelligence" && <SecurityIntelligence snap={snap} data={intelligence} conn={conn} chainValid={chainValid} audit={audit} />}
 
         {tab === "assessment" && snap.artex_plan?.configured
@@ -192,6 +212,23 @@ export function AssessmentTabs({ id }: { id: string }) {
 
         {tab === "assessment" && (
           <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
+            {snap.is_external_service && (snap.state === "running" || snap.state === "paused") ? (
+              // while a real site is being read, the progress card above says what matters;
+              // tool names, models and hashes stay one click away
+              <details className="min-w-0 self-start rounded-xl border border-zinc-200 px-3 py-2 dark:border-zinc-800">
+                <summary className="cursor-pointer text-sm font-semibold">技術的な詳細（検査の記録）</summary>
+                <div className="mt-3">
+                  <AgentActivity
+                    snap={snap}
+                    notes={notes}
+                    audit={audit}
+                    chainValid={chainValid}
+                    externalBusy={labBusy || cardBusy}
+                    onUpdate={setSnap}
+                  />
+                </div>
+              </details>
+            ) : (
             <AgentActivity
               snap={snap}
               notes={notes}
@@ -200,14 +237,21 @@ export function AssessmentTabs({ id }: { id: string }) {
               externalBusy={labBusy || cardBusy}
               onUpdate={setSnap}
             />
+            )}
             <div className="min-w-0 space-y-4">
-              <Card>
+              {/* while running, the progress card at the top already lists the steps */}
+              {snap.state !== "running" && snap.state !== "paused" && <Card>
                 <h2 className="mb-3 text-sm font-semibold">進捗</h2>
                 <PhaseTimeline phases={snap.phases} />
-              </Card>
+              </Card>}
               <Card>
-                <h2 className="mb-2 text-sm font-semibold">診断許可</h2>
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                {/* for a real site, the permit is one plain line; its record stays one click away */}
+                <details open={!snap.is_external_service || undefined}>
+                <summary className="cursor-pointer text-sm font-semibold">
+                  診断許可{snap.is_external_service && <span className="ml-1 font-normal text-zinc-600 dark:text-zinc-300">
+                    {auth.status === "authorized" ? `：${auth.scope.hosts.join(", ")} の読み取りを許可済み` : "：未許可"}</span>}
+                </summary>
+                <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
                   <dt className="text-zinc-500">書面許可</dt><dd>{auth.ref}</dd>
                   <dt className="text-zinc-500">所有確認</dt><dd>{auth.ownership_verified ? "確認済み" : "未確認"}</dd>
                   <dt className="text-zinc-500">期間</dt><dd>{fmtTime(auth.not_before)} 〜 {fmtTime(auth.not_after)}</dd>
@@ -217,6 +261,7 @@ export function AssessmentTabs({ id }: { id: string }) {
                   <dt className="text-zinc-500">ポート</dt><dd>{auth.scope.ports.join(", ")}</dd>
                   <dt className="text-zinc-500">許可操作</dt><dd>{snap.is_external_service && (multiTenant || snap.real_site_read_only) ? "ページの読み取りのみ" : auth.allowed_actions.join(", ")}</dd>
                 </dl>
+                </details>
               </Card>
               {snap.defense_comparison && (
                 <Card className="border-emerald-300 dark:border-emerald-800">
@@ -243,7 +288,7 @@ export function AssessmentTabs({ id }: { id: string }) {
                   </ul>
                 </Card>
               )}
-              {snap.run_history && <RunHistoryCard runs={snap.run_history} />}
+              {snap.run_history && snap.run_history.length > 0 && <RunHistoryCard runs={snap.run_history} />}
               {hist && !snap.run_history && (
                 <Card>
                   <h2 className="mb-2 text-sm font-semibold">前回診断との履歴比較{hist.demo_fixture ? "（架空のデモ履歴）" : ""}</h2>
@@ -297,9 +342,9 @@ export function AssessmentTabs({ id }: { id: string }) {
               compact
             />
             {hasFilter && (
-              <div role="status" className="flex items-center justify-between text-sm">
+              <div id="filtered-findings" role="status" className="vx-rise flex scroll-mt-24 items-center justify-between rounded-xl bg-zinc-900 px-4 py-2.5 text-sm font-semibold text-white dark:bg-white dark:text-zinc-900">
                 <span>{EVIDENCE_STATES.find((s) => s.key === evidenceFilter)?.label ?? "絞り込み結果"}：{findings.length} 件</span>
-                <Link href="?tab=findings" scroll={false} className="text-xs font-semibold underline">絞り込みを解除</Link>
+                <Link href="?tab=findings" scroll={false} className="text-xs font-semibold underline underline-offset-2">絞り込みを解除</Link>
               </div>
             )}
             {hasFilter && findings.length === 0 && <p className="text-sm text-zinc-500">この状態の問題はありません。別の状態を選ぶか、絞り込みを解除してください。</p>}

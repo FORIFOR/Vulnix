@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useRouter } from "next/navigation";
-import { isPublicPage } from "@/lib/publicMode";
+import { isGuestPage, isPublicPage } from "@/lib/publicMode";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getJSON } from "@/lib/api";
 import { SessionContext, type SessionCtx, type SessionInfo } from "@/lib/useSession";
@@ -18,6 +18,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [multiTenant, setMultiTenant] = useState(false);
   const [selfRegistration, setSelfRegistration] = useState(false);
   const [googleOwnership, setGoogleOwnership] = useState(false);
+  const [dnsTxtAvailable, setDnsTxtAvailable] = useState(false);
   const [cloudInventoryConfigured, setCloudInventoryConfigured] = useState(false);
   const [ownershipTrafficMode, setOwnershipTrafficMode] = useState<SessionCtx["ownershipTrafficMode"]>("off");
   const [externalSiteTrafficEnabled, setExternalSiteTrafficEnabled] = useState<boolean | null>(null);
@@ -33,7 +34,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const refresh = useCallback(async () => {
     const version = ++refreshVersion.current;
     try {
-      const me = await getJSON<{ session: SessionInfo | null; orgs?: OrgInfo[]; multi_tenant?: boolean; self_registration?: boolean; google_ownership?: boolean; cloud_inventory_configured?: boolean; ownership_traffic_mode?: SessionCtx["ownershipTrafficMode"]; optional_status_check?: boolean; external_site_traffic_enabled?: boolean }>("/api/auth/me");
+      const me = await getJSON<{ session: SessionInfo | null; orgs?: OrgInfo[]; multi_tenant?: boolean; self_registration?: boolean; google_ownership?: boolean; dns_txt_available?: boolean; cloud_inventory_configured?: boolean; ownership_traffic_mode?: SessionCtx["ownershipTrafficMode"]; optional_status_check?: boolean; external_site_traffic_enabled?: boolean }>("/api/auth/me");
       if (!shouldApplySessionResponse(version, refreshVersion.current, signingOut.current)) return;
       const current = me.multi_tenant ? activeOrg(me.orgs ?? [], getSelectedOrg()) : null;
       // in an organization the workspace acts with the roles there, as the server does
@@ -44,6 +45,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setMultiTenant(Boolean(me.multi_tenant));
       setSelfRegistration(Boolean(me.self_registration));
       setGoogleOwnership(Boolean(me.google_ownership));
+      setDnsTxtAvailable(me.dns_txt_available === true);
       setCloudInventoryConfigured(Boolean(me.cloud_inventory_configured));
       setOwnershipTrafficMode(me.ownership_traffic_mode ?? "off");
       setOptionalStatusCheck(Boolean(me.optional_status_check));
@@ -55,6 +57,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setMultiTenant(false);
       setSelfRegistration(false);
       setGoogleOwnership(false);
+      setDnsTxtAvailable(false);
       setCloudInventoryConfigured(false);
       setOwnershipTrafficMode("off");
       setOptionalStatusCheck(false);
@@ -166,11 +169,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     // Keep protected content hidden while the logout POST is pending, but do
     // not offer another login until its Set-Cookie response has settled.
-    if (!loading && !session && !signingOut.current && !isPublicPage(path)) router.replace("/login");
+    if (!loading && !session && !signingOut.current && !isPublicPage(path) && !isGuestPage(path)) router.replace("/login");
   }, [loading, session, path, router]);
 
   return (
-    <SessionContext.Provider value={{ session, loading, refresh, logout, orgs, multiTenant, selfRegistration, googleOwnership, cloudInventoryConfigured, ownershipTrafficMode, optionalStatusCheck, externalSiteTrafficEnabled,
+    <SessionContext.Provider value={{ session, loading, refresh, logout, orgs, multiTenant, selfRegistration, googleOwnership, dnsTxtAvailable, cloudInventoryConfigured, ownershipTrafficMode, optionalStatusCheck, externalSiteTrafficEnabled,
                                       org: activeOrg(orgs, typeof document === "undefined" ? null : getSelectedOrg()) }}>
       {logoutUnconfirmed ? (
         <main className="flex min-h-dvh flex-col items-center justify-center gap-4 p-6 text-center text-sm">
