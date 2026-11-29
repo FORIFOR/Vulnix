@@ -24,7 +24,7 @@ test("every finding flows through each column once", () => {
   const into = (depth) => flow.links.filter((l) => flow.nodes.find((n) => n.name === l.target).depth === depth)
     .reduce((sum, l) => sum + l.value, 0);
   assert.deepEqual([into(1), into(2), into(3)], [3, 3, 3]);
-  const high = flow.links.find((l) => l.source === "深刻度 高" && l.target === "検出（未実証）");
+  const high = flow.links.find((l) => l.source === "深刻度 高" && l.target === "設定を確認（悪用は未確認）");
   assert.deepEqual([high.value, high.filter], [2, { severity: "high", evidence: "detected" }]);
 });
 
@@ -64,6 +64,6 @@ test("each chart node holds exactly the findings its filter shows", () => {
 
 test("a detected finding is never labelled as proven", () => {
   const names = resultFlow([f("a", "high", "detected"), f("b", "low", "candidate")]).nodes.map((n) => n.name);
-  assert.ok(names.includes("検出（未実証）") && names.includes("未計測の候補"));
-  assert.ok(!names.includes("実証済み"));
+  assert.ok(names.includes("設定を確認（悪用は未確認）") && names.includes("可能性あり（未確認）"));
+  assert.ok(!names.includes("悪用できることを確認"));
 });

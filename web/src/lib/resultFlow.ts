@@ -13,9 +13,10 @@ export const ACTION_LABEL: Record<FindingAction, string> = {
 export const SEVERITY_LABEL: Record<Severity, string> = {
   critical: "重大", high: "高", medium: "中", low: "低", info: "情報",
 };
+// plain words for the chart; the finding cards keep the exact evidence terms
 const EVIDENCE_FLOW_LABEL: Record<EvidenceStatus, string> = {
-  proven: "実証済み", detected: "検出（未実証）", candidate: "未計測の候補",
-  not_reproduced: "再現せず", incomplete: "未完了・要確認", fixture: "デモ資料",
+  proven: "悪用できることを確認", detected: "設定を確認（悪用は未確認）", candidate: "可能性あり（未確認）",
+  not_reproduced: "再現せず", incomplete: "確認できず", fixture: "デモ資料",
 };
 const SEVERITY_ORDER: Severity[] = ["critical", "high", "medium", "low", "info"];
 const EVIDENCE_ORDER: EvidenceStatus[] = ["proven", "detected", "candidate", "incomplete", "not_reproduced", "fixture"];

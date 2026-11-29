@@ -209,6 +209,23 @@ export function AssessmentTabs({ id }: { id: string }) {
 
         {tab === "assessment" && (
           <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
+            {snap.is_external_service && (snap.state === "running" || snap.state === "paused") ? (
+              // while a real site is being read, the progress card above says what matters;
+              // tool names, models and hashes stay one click away
+              <details className="min-w-0 self-start rounded-xl border border-zinc-200 px-3 py-2 dark:border-zinc-800">
+                <summary className="cursor-pointer text-sm font-semibold">技術的な詳細（検査の記録）</summary>
+                <div className="mt-3">
+                  <AgentActivity
+                    snap={snap}
+                    notes={notes}
+                    audit={audit}
+                    chainValid={chainValid}
+                    externalBusy={labBusy || cardBusy}
+                    onUpdate={setSnap}
+                  />
+                </div>
+              </details>
+            ) : (
             <AgentActivity
               snap={snap}
               notes={notes}
@@ -217,6 +234,7 @@ export function AssessmentTabs({ id }: { id: string }) {
               externalBusy={labBusy || cardBusy}
               onUpdate={setSnap}
             />
+            )}
             <div className="min-w-0 space-y-4">
               <Card>
                 <h2 className="mb-3 text-sm font-semibold">進捗</h2>
