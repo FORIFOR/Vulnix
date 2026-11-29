@@ -1,5 +1,6 @@
 // Public landing page. Static content only: it calls no API and shows no data from
 // the control plane, so it is safe to serve through a public tunnel.
+import { LandingCheckForm } from "./LandingCheckForm";
 
 const FEATURES = [
   { icon: "◆", title: "公開ページの設定を確認", body: "所有を確認したサイトの公開ページを1回読み、設定と応答を確認します。追加の読み取り検査は、利用できる環境で明示的に許可された場合だけ行います。" },
@@ -55,6 +56,8 @@ export function Landing({ app = false }: { app?: boolean }) {
               公開版では、所有を確認したサイトの公開ページを1回読み、設定と根拠を日本語で示します。
               模擬ラボでは承認済みの再現試験も試せます。
             </p>
+            {app && <LandingCheckForm />}
+            {app && <p className="mt-2 text-xs text-zinc-500">初回のみ、サイトの持ち主であることの確認と診断内容への同意が必要です。</p>}
             <div className="mt-8 flex flex-wrap gap-3">
               {app ? (
                 <>
@@ -158,7 +161,7 @@ export function Landing({ app = false }: { app?: boolean }) {
         <div className="mx-auto max-w-6xl px-4 py-8 text-xs leading-relaxed text-zinc-500 sm:px-6">
           <p>© Vulnix — Find. Prove. Secure.</p>
           <p className="mt-1">動画と画面は、ローカルの模擬ラボで実際に動かしたときの録画です。実在サービスの診断結果ではありません。</p>
-          <p className="mt-1">公開版の実サイト診断は読み取り専用です。ARTEXの計画と外部AIの解説は、対応する環境で明示的に許可された場合だけ利用できます。</p>
+          <p className="mt-1">公開版の実サイト診断は読み取り専用です。AIによる追加確認の計画と外部AIの解説は、対応する環境で明示的に許可された場合だけ利用できます。</p>
         </div>
       </footer>
     </div>

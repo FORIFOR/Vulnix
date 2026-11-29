@@ -4,8 +4,10 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import { AssetRegistrationModal } from "@/components/AssetRegistrationModal";
-import { OwnershipWizard } from "@/components/OwnershipWizard";
+import { assetProject, ProjectOverview } from "@/components/ProjectOverview";
+import { endpoint, OwnershipWizard } from "@/components/OwnershipWizard";
 import { RiskScore } from "@/components/findings/RiskScore";
+import { PENDING_URL_KEY, SiteCheckHero } from "@/components/SiteCheckHero";
 import { Card, Pill } from "@/components/ui";
 import { getJSON, postJSON } from "@/lib/api";
 import type { Asset } from "@/lib/types";
@@ -38,9 +40,55 @@ function DashboardInner() {
   const [wizardAsset, setWizardAsset] = useState<Asset | null>(null);
   // public beta: plain view (no permit records, no demo targets that need one)
   const { multiTenant: plain } = useSession();
-  const visible = assets?.filter((a) => !(plain && !a.assessment_id && !a.challenge));
+  const lab = assets?.find((asset) => asset.id === "lab" && asset.name === "lab.test" && asset.assessment_id);
+  const requestedProject = params.get("project") ?? "";
+  const project = requestedProject && assets?.some((a) => assetProject(a) === requestedProject) ? requestedProject : "";
+  const visible = assets?.filter((a) => (!project || assetProject(a) === project)
+    && !(plain && !a.assessment_id && !a.challenge));
 
   const [wizardNotice, setWizardNotice] = useState<string | null>(null);
+  const [heroBusy, setHeroBusy] = useState(false);
+  const [heroErr, setHeroErr] = useState<string | null>(null);
+  // a URL typed on the public landing page before signing in: shown, never checked automatically
+  const [pendingUrl] = useState(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      const value = sessionStorage.getItem(PENDING_URL_KEY) ?? "";
+      sessionStorage.removeItem(PENDING_URL_KEY);
+      return value.slice(0, 2048);
+    } catch { return ""; }
+  });
+  // One box for every case: a site already proven and in scope opens its workspace,
+  // one part-way through continues where it stopped, a new one gets its challenge.
+  // Nothing is sent to the site here; the server only records the request.
+  const checkUrl = async (value: string) => {
+    setHeroErr(null);
+    setHeroBusy(true);
+    try {
+      const want = endpoint(value);
+      if (!want) throw new Error("URLを確認してください（例: https://example.com）");
+      const known = assets?.find((a) => a.challenge && a.target_url && endpoint(a.target_url) === want);
+      if (known?.ownership_verified && known.scope_confirmed && known.assessment_id) {
+        await postJSON("/api/assets/select", { id: known.id });
+        router.push(`/assessments/${known.assessment_id}`);
+        return;
+      }
+      let asset = known;
+      if (!asset) {
+        const res = await postJSON<{ asset: Asset; assets: Asset[] }>("/api/assets/challenge",
+          { url: value, ...(project ? { project_label: project } : {}) });
+        setAssets(res.assets);
+        asset = res.assets.find((a) => a.id === res.asset.id) ?? res.asset;
+      }
+      setWizardAsset(asset);
+      setWizardNotice(null);
+      setWizardOpen(true);
+    } catch (e) {
+      setHeroErr((e as Error).message);
+    } finally {
+      setHeroBusy(false);
+    }
+  };
 
   useEffect(() => {
     getJSON<Asset[]>("/api/assets").then((list) => {
@@ -90,20 +138,15 @@ function DashboardInner() {
 
   return (
     <main className="mx-auto max-w-5xl p-4 md:p-8">
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+      <SiteCheckHero onCheck={checkUrl} busy={heroBusy} error={heroErr} initialUrl={pendingUrl} quickDefenseHref={project ? `/quick-defense?project=${encodeURIComponent(project)}` : "/quick-defense"} />
+      <div className="mb-4 mt-10 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold">セキュリティ診断</h1>
+          <h2 className="text-lg font-bold">登録済みのサイト</h2>
           <p className="text-xs text-zinc-500">
-            サイトのURLを入力して所有確認をすると、公開ページの設定を確認し、結果と対策を表示します。
+            所有確認が済んだサイトは、上の欄にURLを入れるか「このサイトを開く」からすぐに診断できます。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Link
-            href="/assessments/scan_001"
-            className="rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-sm font-semibold text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800"
-          >
-            練習用サイトで試す
-          </Link>
           <button
             type="button"
             onClick={() => {
@@ -111,7 +154,7 @@ function DashboardInner() {
               setWizardNotice(null);
               setWizardOpen(true);
             }}
-            className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900"
+            className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
           >
             ＋ サイトを診断する
           </button>
@@ -127,7 +170,7 @@ function DashboardInner() {
             <div>
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="truncate font-semibold">{a.name}</div>
+                  <div className="truncate font-semibold">{a.display_name ?? a.name}</div>
                   <div className="text-xs text-zinc-500">{a.kind}・{a.environment}</div>
                 </div>
                 <Pill className={STATUS_CLS[a.status] ?? "bg-zinc-200 text-zinc-800"}>{a.status}</Pill>
@@ -144,7 +187,7 @@ function DashboardInner() {
             </div>
 
             <div className="mt-4 flex items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
-              {a.assessment_id ? (
+              {a.assessment_id && (!a.challenge || (a.ownership_verified && a.scope_confirmed)) ? (
                 <button
                   type="button"
                   disabled={busyId === a.id}
@@ -162,7 +205,7 @@ function DashboardInner() {
                   }}
                   className="flex-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900"
                 >
-                  所有確認を続ける →
+                  {a.ownership_verified ? "診断範囲を確認する →" : "所有確認を続ける →"}
                 </button>
               ) : (
                 <button
@@ -191,6 +234,25 @@ function DashboardInner() {
         ))}
       </div>
 
+      {/* management and lab tools: out of the beginner's way, one click away */}
+      <details open={Boolean(project) || undefined} className="mt-8 rounded-2xl border border-zinc-200 px-4 py-3 dark:border-zinc-800">
+        <summary className="cursor-pointer text-sm font-semibold">その他の機能（プロジェクト・模擬ラボ・分析）</summary>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Link href="/assessments/scan_001?tab=intelligence" className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold dark:border-zinc-700">
+            分析を開く
+          </Link>
+          {lab ? <button
+            type="button"
+            disabled={busyId === lab.id}
+            onClick={() => handleSelectAsset(lab)}
+            className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold disabled:opacity-50 dark:border-zinc-700"
+          >
+            隔離ラボを開く
+          </button> : <Link href="/assets" className="text-sm underline">登録済みサイト・隔離ラボ</Link>}
+        </div>
+        {assets && <div className="mt-3"><ProjectOverview assets={assets} selected={project} page="/dashboard" /></div>}
+      </details>
+
       <p className="mt-6 text-xs text-zinc-500">
         まだ診断していないサイトを「安全」とは判定しません。診断できるのは、所有確認が済んだサイトだけです。
       </p>
@@ -206,6 +268,8 @@ function DashboardInner() {
         key={wizardOpen ? `open-${wizardAsset?.id ?? "new"}` : "closed"}
         open={wizardOpen}
         initialAsset={wizardAsset}
+        projectLabel={wizardAsset ? assetProject(wizardAsset) : project}
+        knownAssets={assets}
         notice={wizardNotice}
         onClose={() => setWizardOpen(false)}
         onAssetsChanged={setAssets}

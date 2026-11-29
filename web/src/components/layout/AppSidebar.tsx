@@ -31,10 +31,11 @@ function UnstoppedWorkersAlert() {
 }
 
 const NAV = [
-  { href: "/dashboard", label: "ホーム", icon: "⌂" },
-  { href: "/assets", label: "サイト", icon: "▤" },
-  { href: "/assessments/scan_001", label: "診断ワークスペース", icon: "◎" },
-  { href: "/settings", label: "設定", icon: "⚙" },
+  { href: "/dashboard", label: "ホーム", short: "ホーム", icon: "⌂" },
+  { href: "/assets", label: "サイト", short: "サイト", icon: "▤" },
+  { href: "/api-check", label: "API診断", short: "API診断", icon: "⇄" },
+  { href: "/assessments/scan_001", label: "診断ワークスペース", short: "診断結果", icon: "◎" },
+  { href: "/settings", label: "設定", short: "設定", icon: "⚙" },
 ];
 
 export function AppSidebar() {
@@ -44,16 +45,19 @@ export function AppSidebar() {
       aria-label="メイン"
       className="flex flex-wrap shrink-0 items-center gap-1 border-b border-zinc-200 bg-zinc-50 px-3 py-2 md:h-dvh md:w-56 md:flex-nowrap md:flex-col md:items-stretch md:border-b-0 md:border-r md:px-3 md:py-4 dark:border-zinc-800 dark:bg-zinc-950"
     >
-      <Link href="/dashboard" className="mr-auto flex items-center gap-2 px-2 md:mb-6 md:mr-0">
+      <Link href="/dashboard" className="flex shrink-0 items-center gap-2 px-1 md:mb-6 md:px-2">
         <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">
           V
         </span>
         <span className="leading-tight">
-          <span className="block text-sm font-semibold">Vulnix</span>
+          <span className="sr-only text-sm font-semibold sm:not-sr-only sm:block">Vulnix</span>
           <span className="hidden text-[11px] text-zinc-500 md:block">Find. Prove. Secure.</span>
         </span>
       </Link>
       <OrgSwitcher />
+      {/* phone: sign-out stays on the first row; the full badge is in the sidebar on wider screens */}
+      <CompactSignOut />
+      <div aria-hidden className="h-0 basis-full md:hidden" />
       <UnstoppedWorkersAlert />
       {NAV.map((n) => {
         const active = path === n.href || (n.href !== "/dashboard" && path.startsWith(n.href.split("/").slice(0, 2).join("/")));
@@ -62,21 +66,33 @@ export function AppSidebar() {
             key={n.href}
             href={n.href}
             aria-current={active ? "page" : undefined}
-            className={`flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm ${
+            className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] sm:flex-none sm:flex-row sm:gap-2 sm:px-2.5 sm:py-2 sm:text-sm ${
               active ? "bg-zinc-200 font-semibold dark:bg-zinc-800" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
             }`}
           >
-            <span aria-hidden className="w-4 text-center">{n.icon}</span>
-            {/* the words stay readable by a screen reader when only the icon is shown */}
-            <span className="sr-only sm:not-sr-only">{n.label}</span>
+            <span aria-hidden className="w-4 text-center text-base leading-none sm:text-sm">{n.icon}</span>
+            {/* a phone shows a short word under each icon; wider screens show the full name */}
+            <span className="whitespace-nowrap sm:hidden">{n.short}</span>
+            <span className="hidden sm:inline">{n.label}</span>
           </Link>
         );
       })}
-      <div className="mt-auto flex items-center gap-2 md:block">
+      <div className="mt-auto hidden md:block">
         <OperatorBadge />
         <SidebarNote />
       </div>
     </nav>
+  );
+}
+
+function CompactSignOut() {
+  const { session, logout } = useSession();
+  if (!session) return null;
+  return (
+    <button onClick={logout} title={session.operator}
+      className="shrink-0 rounded-md border border-zinc-300 px-2 py-1 text-xs font-medium hover:bg-zinc-100 md:hidden dark:border-zinc-600 dark:hover:bg-zinc-800">
+      ログアウト
+    </button>
   );
 }
 
