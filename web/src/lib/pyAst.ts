@@ -219,16 +219,18 @@ export function parsePython(src: string): Module {
   function power(): Expr {
     const line = lineNo();
     let base: Expr;
-    if (at("await")) { p++; base = { k: "Await", value: postfix(atom()), line }; }
-    else base = postfix(atom());
+    if (at("await")) { p++; const start = lineNo(); base = { k: "Await", value: postfix(atom(), start), line }; }
+    else base = postfix(atom(), line);
     if (eat("**")) return { k: "Bin", op: "**", left: base, right: unary(), line };
     return base;
   }
-  function postfix(e: Expr): Expr {
+  function postfix(e: Expr, start: number): Expr {
     for (;;) {
-      const line = lineNo();
+      // like CPython, a chained attribute / call / subscript starts where the whole expression
+      // starts, including an opening parenthesis: `(a or b).strip()`
+      const line = start;
       if (eat(".")) { e = { k: "Attr", value: e, attr: name(), line }; continue; }
-      if (at("(")) { p++; const { args, kw } = callArgs(); e = { k: "Call", func: e, args, kw, line: e.line }; continue; }
+      if (at("(")) { p++; const { args, kw } = callArgs(); e = { k: "Call", func: e, args, kw, line }; continue; }
       if (at("[")) { p++; const slice = subscript(); expect("]"); e = { k: "Sub", value: e, slice, line }; continue; }
       return e;
     }
@@ -420,7 +422,8 @@ export function parsePython(src: string): Module {
       try {
         const m = parsePython(inner);
         const s = m.body[0];
-        if (s && s.k === "Expr") out.push(relocate(s.value, line));
+        // the line of this {...} part inside a multi-line string
+        if (s && s.k === "Expr") out.push(relocate(s.value, line + (text.slice(0, i).match(/\n/g)?.length ?? 0)));
       } catch { /* ignore an unreadable part */ }
       i = j - 1;
     }
