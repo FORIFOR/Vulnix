@@ -6,7 +6,7 @@ import type { Snapshot } from "@/lib/types";
 import type { Conn } from "@/lib/useAssessment";
 import { useSession } from "@/lib/useSession";
 import { ExecutionControls } from "../assessment/ExecutionControls";
-import { RiskScore } from "../findings/RiskScore";
+import { HelpPopover } from "../learning/HelpPopover";
 import { Pill } from "../ui";
 
 const CONN: Record<Conn, string> = {
@@ -50,25 +50,24 @@ export function WorkspaceHeader({ snap, conn, onUpdate, refetch }: {
             {/* the live link matters while results can still change */}
             {(live || conn !== "live") && <span className="ml-2 text-xs" aria-live="polite">● {CONN[conn]}</span>}
           </p>
-          {/* phone: the score as one line instead of a block */}
-          <p className="mt-0.5 text-sm sm:hidden">
-            総合リスク{" "}
-            {shownRisk ? <><span className="font-bold tabular-nums">{shownRisk.score}</span>/100（{shownRisk.label}{shownRisk.provisional ? "・暫定" : ""}）</>
+          {/* The score is context, not the headline: what to fix leads in the results.
+              Before any check has run, or when a run failed before finding anything, it
+              says 未診断 rather than a misleading 0 / 低リスク. */}
+          <p className="mt-0.5 flex items-center text-sm text-zinc-600 dark:text-zinc-300">
+            総合スコア{" "}
+            {shownRisk ? <><span className="ml-1 font-semibold tabular-nums">{shownRisk.score}</span>/100（{shownRisk.label}{shownRisk.provisional ? "・暫定" : ""}）</>
               : "未診断（安全とは判定していません）"}
+            <HelpPopover term="risk_score" context={shownRisk?.basis} />
           </p>
         </div>
-        <div className="hidden items-center gap-4 sm:flex">
-          {/* Before any check has run, or when a run failed before finding anything, show
-              "未診断" rather than a misleading 0 / 低リスク. */}
-          <RiskScore risk={shownRisk} />
-        </div>
       </div>
-      <div className={`mt-3 ${live ? "hidden sm:flex" : "flex"} flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-zinc-100 px-3 py-2 text-xs dark:bg-zinc-900`}>
+      {/* a real site's provenance note moves into 診断方法と確認範囲 once nothing is running */}
+      {(!snap.is_external_service || live) && <div className={`mt-3 ${live ? "hidden sm:flex" : "flex"} flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-zinc-100 px-3 py-2 text-xs dark:bg-zinc-900`}>
         <span className="min-w-0 max-w-full wrap-anywhere font-semibold">{source.plan}</span>
         {/* zinc-600 on zinc-100 keeps 4.5:1 (WCAG AA); zinc-500 did not */}
         <span className="hidden min-w-0 max-w-full wrap-anywhere text-zinc-600 sm:inline dark:text-zinc-400">{source.explanation}</span>
         {snap.is_external_service && (multiTenant || snap.real_site_read_only) && <span className="text-zinc-600 dark:text-zinc-400">読み取り専用の診断</span>}
-      </div>
+      </div>}
       {/* the progress card below the tabs names the current step */}
       <div className="mt-3">
         <ExecutionControls snap={snap} onUpdate={onUpdate} refetch={refetch} />

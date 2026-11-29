@@ -135,7 +135,7 @@ def first_visit_after(page, rec: Recorder, target: str, dns) -> None:
     page.wait_for_url("**action=priority**")
     page.get_by_text("絞り込み結果：1 件").wait_for()
     rec.shot("chart-filtered")
-    page.get_by_role("link", name="原因と直し方 →").first.click()
+    page.get_by_role("link", name="修正方法を見る →").first.click()
     page.wait_for_url("**/findings/**")
     page.wait_for_timeout(600)
     rec.shot("finding-detail")

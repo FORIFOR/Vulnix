@@ -544,20 +544,30 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
             </div>}
             {method === "well_known" && fileAvailable && canRegister && ownershipTrafficMode !== "off" && (
               <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
-                <p>ファイルを下のURLで公開してください。</p>
+                <p>サイトに確認用のファイルを1つ置きます。</p>
+                <details><summary className="cursor-pointer font-semibold">設定の手順</summary>
+                <ol className="mt-1 list-decimal space-y-0.5 pl-5 text-zinc-600 dark:text-zinc-300">
+                  <li>下の「確認用ファイルをダウンロード」でファイルを保存します。</li>
+                  <li>サイトのファイルを置く場所（サーバーの公開フォルダやホスティングの管理画面）にアップロードし、下のURLで開けるようにします。</li>
+                  <li>ブラウザでそのURLを開いて文字が表示されたら、「確認する」を押します。</li>
+                </ol>
+                </details>
                 <dl><CopyRow label="URL" value={challenge.well_known_url} /></dl>
                 <a className="inline-block font-semibold underline" download="vulnix-verify.txt"
                   href={`data:text/plain;charset=utf-8,${encodeURIComponent(challenge.well_known_content)}`}>確認用ファイルをダウンロード</a>
+                <p className="text-zinc-600 dark:text-zinc-300">自分で置けない場合は、ファイルとURLをサイトの管理担当者に送り、置いてもらってください。</p>
               </div>
             )}
             {method === "dns_txt" && dnsTxtAvailable && canRegister && ownershipTrafficMode !== "off" && (
               <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
                 <p>ドメインの設定でTXTレコードを追加してください。</p>
-                <ol className="list-decimal space-y-0.5 pl-5 text-zinc-600 dark:text-zinc-300">
+                <details><summary className="cursor-pointer font-semibold">設定の手順</summary>
+                <ol className="mt-1 list-decimal space-y-0.5 pl-5 text-zinc-600 dark:text-zinc-300">
                   <li>ドメインを管理しているサービスの「DNS設定」画面を開きます。</li>
                   <li>種類「TXT」のレコードを追加し、下の「名前」と「値」をそのまま貼り付けて保存します。</li>
                   <li>数分から1時間ほど待ってから「確認する」を押します。</li>
                 </ol>
+                </details>
                 <p className="text-zinc-600 dark:text-zinc-300">設定画面が分からない場合は、「名前と値をまとめてコピー」してサイトの管理担当者に送ってください。</p>
                 <dl className="space-y-1.5">
                   <CopyRow label="名前" value={challenge.dns_txt_name} />

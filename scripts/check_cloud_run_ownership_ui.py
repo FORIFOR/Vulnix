@@ -137,7 +137,7 @@ def main() -> None:
                     page.wait_for_url("**/assessments/*")
                     assert svc._external_entry(HOST) is not None
                     assert svc.snapshot()["state"] == "idle"
-                    page.get_by_text("診断内容と許可範囲", exact=True).wait_for()
+                    page.get_by_text("診断方法と確認範囲", exact=True).wait_for()
                     page.goto(base + "/dashboard")
                     page.get_by_role("button", name="＋ サイトを診断する").click()
                     page.get_by_label("診断するサイトのURL").fill(f"https://{HOST}/")

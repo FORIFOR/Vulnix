@@ -67,3 +67,15 @@ test("a detected finding is never labelled as proven", () => {
   assert.ok(names.includes("設定を確認（悪用は未確認）") && names.includes("可能性あり（未確認）"));
   assert.ok(!names.includes("悪用できることを確認"));
 });
+
+test("the narrow chart skips the evidence column and keeps every count", () => {
+  const rows = [f("a", "high", "detected"), f("b", "high", "candidate"), f("c", "low", "detected")];
+  const flow = resultFlow(rows, { compact: true });
+  assert.ok(flow.nodes.every((n) => n.depth <= 2));
+  for (const link of flow.links) {
+    const { severity, evidence, action } = link.filter;
+    const shown = rows.filter((r) => (!severity || r.severity === severity) && (!evidence || r.evidence_status === evidence)
+      && (!action || findingAction(r) === action)).length;
+    assert.equal(link.value, shown, `${link.source} → ${link.target}`);
+  }
+});

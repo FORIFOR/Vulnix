@@ -34,16 +34,20 @@ export type FlowFilter = { severity?: Severity; evidence?: EvidenceStatus; actio
 export interface FlowNode { name: string; filter: FlowFilter; depth: number; color: string }
 export interface FlowLink { source: string; target: string; value: number; filter: FlowFilter }
 
+// Only severity and "fix first" carry color; everything else stays neutral so the
+// bands read as one quiet shape and the colored marks stand out.
+const NEUTRAL = "#a1a1aa";
 const COLORS: Record<string, string> = {
-  critical: "#b42335", high: "#d9622b", medium: "#d9a21b", low: "#4f8fd1", info: "#9aa1ad",
-  proven: "#7a2be2", detected: "#3f63d8", candidate: "#9aa1ad", incomplete: "#b7bcc6", not_reproduced: "#1f9d6b", fixture: "#c6cad2",
-  priority: "#b42335", planned: "#d9a21b", needs_check: "#7b8494", resolved: "#1f9d6b", reference: "#aab0bb",
+  critical: "#b42335", high: "#d9622b", medium: "#c99a2e", low: "#7c9cc4", info: NEUTRAL,
+  proven: NEUTRAL, detected: NEUTRAL, candidate: NEUTRAL, incomplete: NEUTRAL, not_reproduced: "#1f9d6b", fixture: NEUTRAL,
+  priority: "#b42335", planned: "#c99a2e", needs_check: NEUTRAL, resolved: "#1f9d6b", reference: NEUTRAL,
 };
 
-/** Sankey rows: all findings → severity → evidence → what to do. Only non-zero flows. */
-export function resultFlow(rows: Finding[]) {
+/** Sankey rows: all findings → severity → evidence → what to do. Only non-zero flows.
+ * `compact` (narrow screens) leaves out the evidence column. */
+export function resultFlow(rows: Finding[], { compact = false }: { compact?: boolean } = {}) {
   const total = rows.length;
-  const root = `問題 ${total}件`;
+  const root = "見つかった問題";   // the label adds the count
   const nodes = new Map<string, FlowNode>();
   const links = new Map<string, FlowLink>();
   const add = (name: string, node: Omit<FlowNode, "name">) => { if (!nodes.has(name)) nodes.set(name, { name, ...node }); };
@@ -62,11 +66,15 @@ export function resultFlow(rows: Finding[]) {
     const evName = EVIDENCE_FLOW_LABEL[ev];
     const actName = ACTION_LABEL[action];
     add(sevName, { filter: { severity: sev }, depth: 1, color: COLORS[sev] });
-    add(evName, { filter: { evidence: ev }, depth: 2, color: COLORS[ev] });
-    add(actName, { filter: { action }, depth: 3, color: COLORS[action] });
+    add(actName, { filter: { action }, depth: compact ? 2 : 3, color: COLORS[action] });
     link(root, sevName, { severity: sev });
-    link(sevName, evName, { severity: sev, evidence: ev });
-    link(evName, actName, { evidence: ev, action });
+    if (compact) {
+      link(sevName, actName, { severity: sev, action });
+    } else {
+      add(evName, { filter: { evidence: ev }, depth: 2, color: COLORS[ev] });
+      link(sevName, evName, { severity: sev, evidence: ev });
+      link(evName, actName, { evidence: ev, action });
+    }
   }
   const order = (n: FlowNode) => n.depth * 100 + [...SEVERITY_ORDER, ...EVIDENCE_ORDER, ...ACTIONS]
     .findIndex((k) => (n.filter.severity ?? n.filter.evidence ?? n.filter.action) === k);

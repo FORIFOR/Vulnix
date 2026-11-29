@@ -18,7 +18,6 @@ export function FindingLearningCard({ finding: f, localLab, busy = false }: { fi
           // a finding with its own impact text explains itself; a glossary term can be shared by several findings
           : (f.impact ? f.summary : term?.detail) || reason.text || "弱点の説明はまだ記録されていません。"}</dd></div>
         <div><dt className="font-semibold">何が起こる？</dt><dd className="mt-1">{f.impact || term?.easy || f.summary}</dd><dd className="mt-1 text-xs text-zinc-500">問題が成立する場合の一般的な影響です。今回の検証結果とは区別してください。</dd></div>
-        <div><dt className="font-semibold">どう直す？</dt><dd className="mt-1">{f.remediation.steps[0] || "修正手順はまだ記録されていません。"}</dd></div>
       </dl>
       {evidence && (
         <section aria-label="最新のIDOR検証" className="mt-4 rounded-lg border border-zinc-200 p-3 dark:border-zinc-700">
