@@ -3242,6 +3242,64 @@ class TestPublicReadOnlyRealSitesReview(TestPublicReadOnlyRealSites):
         return {"reviewed_asset_id": saved["review"]["asset_id"],
                 "reviewed_authority_generation": saved["review"]["authority_generation"]}
 
+    def _permits(self, rows):
+        """Name an operator permit file for this test (the per-target gate is on)."""
+        import tempfile as _tf
+        d = _tf.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        f = Path(d.name) / "diagnosis-policy.json"
+        f.write_text(json.dumps(rows))
+        f.chmod(0o600)
+        p = patch.dict(os.environ, {"VULNIX_DIAGNOSIS_POLICY_FILE": str(f)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _permit(org, url, **over):
+        now = int(time.time())
+        return {"id": over.pop("id", "p1"), "org": org, "url": url, "not_before": now - 60, "expires_at": now + 3600,
+                "max_runs": over.pop("max_runs", 2), "requested_by": "alice", "approved_by": "approver",
+                "stop_contact": "operator", **over}
+
+    def test_without_a_permit_a_real_site_is_not_started(self):
+        a = self.signup("alice")
+        self._permits([])
+        saved = self._save(a, "next-standards.com")
+        with patch("aegis.assessment.AssessmentService.start") as start:
+            code, body = self.req(a, f"/assessments/{saved['snapshot']['id']}/start", self._start_body(saved))
+        self.assertEqual(code, 403, body)
+        self.assertIn("診断許可", body["error"])
+        start.assert_not_called()
+
+    def test_a_permit_starts_only_its_own_org_and_origin(self):
+        a, b = self.signup("alice"), self.signup("bobby")
+        a_org = a["orgs"][0]["id"]
+        self._permits([self._permit(a_org, "https://next-standards.com/")])
+        saved_b = self._save(b, "next-standards.com")          # same site, another organization
+        with patch("aegis.assessment.AssessmentService.start") as start:
+            self.assertEqual(self.req(b, f"/assessments/{saved_b['snapshot']['id']}/start",
+                                      self._start_body(saved_b))[0], 403)
+            start.assert_not_called()
+            other = self._save(a, "shop.example.com")             # alice's other, unpermitted site
+            self.assertEqual(self.req(a, f"/assessments/{other['snapshot']['id']}/start",
+                                      self._start_body(other))[0], 403)
+            start.assert_not_called()
+            saved_a = self._save(a, "next-standards.com")
+            self.assertEqual(self.req(a, f"/assessments/{saved_a['snapshot']['id']}/start",
+                                      self._start_body(saved_a))[0], 200)
+            start.assert_called_once()
+
+    def test_a_permit_runs_only_as_often_as_approved(self):
+        a = self.signup("alice")
+        self._permits([self._permit(a["orgs"][0]["id"], "https://next-standards.com/", max_runs=1)])
+        saved = self._save(a, "next-standards.com")
+        aid = saved["snapshot"]["id"]
+        with patch("aegis.assessment.AssessmentService.start"), patch("aegis.assessment.AssessmentService.restart",
+                                                                      return_value={}):
+            self.assertEqual(self.req(a, f"/assessments/{aid}/start", self._start_body(saved))[0], 200)
+            again = self._reviewed(a, aid)
+            self.assertEqual(self.req(a, f"/assessments/{aid}/restart", again)[0], 403)
+
     def test_the_saved_review_names_the_site_just_saved(self):
         a = self.signup("alice")
         saved = self._save(a, "next-standards.com")

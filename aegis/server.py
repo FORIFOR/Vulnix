@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import cloud_inventory, google_ownership, ownership_policy
+from . import cloud_inventory, diagnosis_policy, google_ownership, ownership_policy
 from .assessment import (ApproverRequired, AssessmentService, SeparationConfigError, StopNotConfirmed,
                          separate_l2_approver_from_env)
 from .audit import AuditWriteFailed
@@ -463,6 +463,17 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                 pass
 
         # ---- helpers --------------------------------------------------------
+        def _diagnosis_permit_used(self, svc, actor) -> bool:
+            """Spend one run of the operator permit for the open site; audited either way."""
+            org = getattr(self, "_bound_org", DEFAULT_ORG)
+            url = str(svc.a.asset.get("target_url") or svc.a.target_url or "")
+            permit = diagnosis_policy.find(org, url, time.time())
+            spent = bool(permit) and diagnosis_policy.use(permit)
+            svc.audit.record("diagnosis.permit_used" if spent else "diagnosis.permit_refused", actor=actor,
+                             url=url[:300], permit_id=permit.id if permit else None,
+                             approved_by=permit.approved_by if permit else None)
+            return spent
+
         def _json(self, code: int, obj, extra_headers: list[tuple[str, str]] = ()) -> None:
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
@@ -2333,6 +2344,10 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                         elif (not (REAL_SERVICE_DIAGNOSIS or REAL_SITE_L1_ONLY)
                               and svc._in_ownership_flow(svc.a.asset.get("name"))):
                             refusal = (403, "この環境では実サイトへの診断通信は無効です")
+                        elif real_site and diagnosis_policy.required() and not self._diagnosis_permit_used(svc, actor):
+                            # per-target operator permit: only the approved organization and origin,
+                            # inside its window and run budget (on top of ownership and the review)
+                            refusal = (403, "このサイトには有効な診断許可がありません。運営者の承認（対象・期間・回数・承認者）が必要です。")
                         elif p == base + "/start":
                             svc.start(actor=actor)
                         else:
