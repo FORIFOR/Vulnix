@@ -9,7 +9,8 @@ export function RunProgress({ snap }: { snap: Snapshot }) {
   const done = phases.filter((p) => p.status === "done" || p.status === "skipped").length;
   const current = phases.find((p) => p.status === "running");
   const pct = phases.length ? Math.round((done / phases.length) * 100) : 0;
-  const now = snap.activity?.title || current?.detail || "次の確認を準備しています";
+  // the step's plain name; its technical detail (request counts and the like) stays in the log
+  const now = current?.label || "次の確認を準備しています";
   return (
     <section aria-label="診断の進み具合" className="vx-rise mb-4 rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5 dark:border-zinc-800 dark:bg-zinc-900">
       <div className="flex items-baseline justify-between gap-3">
@@ -22,7 +23,7 @@ export function RunProgress({ snap }: { snap: Snapshot }) {
       </div>
       <p className="mt-3 text-sm">
         <span className="text-zinc-500">いま確認していること：</span>
-        <span className="font-medium">{current ? `${current.label} — ` : ""}{now}</span>
+        <span className="font-medium">{now}</span>
       </p>
       <ol className="mt-3 flex flex-wrap gap-1.5 text-[11px]" aria-label="ステップ">
         {phases.map((p) => (

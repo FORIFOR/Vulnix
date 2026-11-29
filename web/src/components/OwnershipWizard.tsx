@@ -654,7 +654,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
               <span>AIが提案した場合、上記の固定パスへの追加の読み取りを最大1回許可します（任意）。</span>
             </label>}
             <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" disabled={busy || trafficBlocked || !canConfirmScope || !confirmed} onClick={() => confirmScope(false)} className="rounded-lg border border-zinc-300 px-4 py-2 text-xs font-semibold hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800">
+              <button type="button" disabled={busy || trafficBlocked || !canConfirmScope || !confirmed} onClick={() => confirmScope(false)} className="mr-auto px-1 py-2 text-xs text-zinc-600 underline underline-offset-2 disabled:no-underline disabled:opacity-50 dark:text-zinc-300">
                 診断範囲を保存
               </button>
               <button type="button" disabled={busy || trafficBlocked || !canConfirmScope || !confirmed} onClick={() => confirmScope(true)} className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-zinc-700 disabled:opacity-50 dark:bg-white dark:text-zinc-900">

@@ -193,7 +193,7 @@ export function AssessmentTabs({ id }: { id: string }) {
           target={snap.target_url ?? snap.asset.name} external={Boolean(snap.is_external_service)} /></div>}
         {snap.is_external_service && <RealServicePanel snap={snap} onUpdate={setSnap} />}
 
-        {tab !== "intelligence" && <EvidenceOverview snap={{ ...snap, evidence_summary: intelligence.evidence }} selected={tab === "findings" ? evidenceFilter : "all"} />}
+        {tab !== "intelligence" && !(tab === "assessment" && (snap.state === "running" || snap.state === "paused")) && <EvidenceOverview snap={{ ...snap, evidence_summary: intelligence.evidence }} selected={tab === "findings" ? evidenceFilter : "all"} />}
         {tab === "intelligence" && <SecurityIntelligence snap={snap} data={intelligence} conn={conn} chainValid={chainValid} audit={audit} />}
 
         {tab === "assessment" && snap.artex_plan?.configured

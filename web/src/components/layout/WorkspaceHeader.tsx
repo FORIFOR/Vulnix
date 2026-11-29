@@ -23,7 +23,8 @@ export function WorkspaceHeader({ snap, conn, onUpdate, refetch }: {
   onUpdate: (s: Snapshot) => void;
   refetch: () => void;
 }) {
-  const done = snap.phases.filter((p) => p.status === "done").length;
+  // a step that did not apply (e.g. no L2 on a read-only run) counts as passed through
+  const done = snap.phases.filter((p) => p.status === "done" || p.status === "skipped").length;
   const currentCheck = snap.phases.find((phase) => phase.status === "running");
   const auth = snap.authorization;
   const source = diagnosisSource(snap);
@@ -45,7 +46,7 @@ export function WorkspaceHeader({ snap, conn, onUpdate, refetch }: {
             <Pill className={STATE[snap.state].cls}>{STATE[snap.state].label}</Pill>
           </div>
           <p className="mt-0.5 text-sm text-zinc-500">
-            {snap.asset.kind}・{snap.asset.environment}・{done} / {snap.phases.length} ステップ完了
+            {snap.asset.kind}・{snap.asset.environment}・{snap.state === "completed" ? "診断完了" : `${done} / ${snap.phases.length} ステップ完了`}
             <span className="ml-2 text-xs" aria-live="polite">● {CONN[conn]}</span>
           </p>
           {/* phone: the score as one line instead of a block */}

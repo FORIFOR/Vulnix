@@ -147,17 +147,6 @@ function DashboardInner() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Link href="/assessments/scan_001?tab=intelligence" className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold dark:border-zinc-700">
-            分析を開く
-          </Link>
-          {lab ? <button
-            type="button"
-            disabled={busyId === lab.id}
-            onClick={() => handleSelectAsset(lab)}
-            className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold disabled:opacity-50 dark:border-zinc-700"
-          >
-            隔離ラボを開く
-          </button> : <Link href="/assets" className="text-sm underline">登録済みサイト・隔離ラボ</Link>}
           <button
             type="button"
             onClick={() => {
@@ -175,7 +164,6 @@ function DashboardInner() {
       {err && <p role="alert" className="mb-4 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">{err}</p>}
       {!assets && !err && <p className="text-sm text-zinc-500">読み込み中…</p>}
 
-      {assets && <ProjectOverview assets={assets} selected={project} page="/dashboard" />}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {visible?.map((a) => (
           <Card key={a.id} className="flex h-full flex-col justify-between">
@@ -245,6 +233,25 @@ function DashboardInner() {
           </Card>
         ))}
       </div>
+
+      {/* management and lab tools: out of the beginner's way, one click away */}
+      <details open={Boolean(project) || undefined} className="mt-8 rounded-2xl border border-zinc-200 px-4 py-3 dark:border-zinc-800">
+        <summary className="cursor-pointer text-sm font-semibold">その他の機能（プロジェクト・模擬ラボ・分析）</summary>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Link href="/assessments/scan_001?tab=intelligence" className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold dark:border-zinc-700">
+            分析を開く
+          </Link>
+          {lab ? <button
+            type="button"
+            disabled={busyId === lab.id}
+            onClick={() => handleSelectAsset(lab)}
+            className="rounded-lg border border-zinc-300 px-3.5 py-2 text-sm font-semibold disabled:opacity-50 dark:border-zinc-700"
+          >
+            隔離ラボを開く
+          </button> : <Link href="/assets" className="text-sm underline">登録済みサイト・隔離ラボ</Link>}
+        </div>
+        {assets && <div className="mt-3"><ProjectOverview assets={assets} selected={project} page="/dashboard" /></div>}
+      </details>
 
       <p className="mt-6 text-xs text-zinc-500">
         まだ診断していないサイトを「安全」とは判定しません。診断できるのは、所有確認が済んだサイトだけです。

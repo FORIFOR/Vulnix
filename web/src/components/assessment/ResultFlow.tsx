@@ -78,7 +78,7 @@ export function ResultFlow({ rows, assessmentId, state, target, external }: {
           label={`問題${flow.total}件を、深刻度、確認の状況、対応の目安に分けた図`} />
         <p className="px-2 pb-2 text-[11px] text-zinc-500">図の帯や項目を押すと、該当する問題だけを下に表示します。</p>
       </div>
-      {first.length > 0 && <div className="border-t border-zinc-100 px-4 py-3 sm:px-5 lg:border-l lg:border-t-0 dark:border-zinc-800">
+      {first.length > 0 && <div className="order-first border-b border-zinc-100 px-4 py-3 sm:px-5 lg:order-none lg:border-b-0 lg:border-l dark:border-zinc-800">
         <h3 className="mb-2 text-sm font-semibold">まず修正する項目</h3>
         <ol className="space-y-2">
           {first.map((f, i) => (
@@ -96,7 +96,7 @@ export function ResultFlow({ rows, assessmentId, state, target, external }: {
           ))}
         </ol>
       </div>}
-      {first.length === 0 && <div className="border-t border-zinc-100 px-4 py-3 text-sm text-zinc-600 lg:border-l lg:border-t-0 dark:border-zinc-800 dark:text-zinc-300">
+      {first.length === 0 && <div className="order-first border-b border-zinc-100 px-4 py-3 text-sm text-zinc-600 lg:order-none lg:border-b-0 lg:border-l dark:border-zinc-800 dark:text-zinc-300">
         すぐに修正が必要な問題は見つかっていません。下の一覧で、確認が必要な項目と参考情報を確認してください。
       </div>}
       </div>
