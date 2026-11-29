@@ -2,8 +2,11 @@ import ts from "typescript";
 import { parseAllDocuments } from "yaml";
 import { inspectRuntimeFile, type PlannedCheck } from "./runtimePlan";
 import { pythonFlow, type PythonFlowKind } from "./pythonFlow";
+import { walkExprs } from "./pyAst";
 import { generateFixes } from "./fixPatch";
 import { analyzePythonApp, RULE_SEVERITY } from "./pythonApp";
+import { buildGraph } from "./pyGraph";
+import { runChecks } from "./pyChecks";
 
 // fix methods checked on the sample apps with real Flask (tests/fixtures/fix_eval, CI web job)
 const SAMPLE_VERIFIED = new Set(["redirect", "path", "sql", "command", "xss"]);
@@ -43,7 +46,7 @@ export function classifyPath(path: string) {
   // reference copies of other code (docs/, vendored snapshots) are not the product's own source
   if (parts.slice(1).some((part) => /^(?:_zip-source|third_party|vendored)$/i.test(part))) return null;
   if ((source.test(name) || artifact.test(name)) && parts.slice(1).some((part) => /^(?:docs?|examples?)$/i.test(part))) return null;
-  if (sbomName.test(name) || artifact.test(name) || /\.(?:ya?ml|tf\.json|tf)$/i.test(name)) return { name, priority: 0 };
+  if (sbomName.test(name) || artifact.test(name) || /\.(?:ya?ml|tf\.json|tf)$/i.test(name) || /^(?:firestore|storage)\.rules$/i.test(name)) return { name, priority: 0 };
   if (source.test(name)) return { name, priority: /auth|access|db|sql|xml|render|route|handler|webhook|session|middleware/i.test(name) ? 1 : 2 };
   return null;
 }
@@ -60,6 +63,28 @@ const PYTHON_FLOW: Record<PythonFlowKind, [string, string]> = {
   redirect: ["外部入力からリダイレクト先", "リダイレクト先は相対パスか許可したホストに限定する。"],
 };
 
+function* walkCalls(fn: { def: { body: unknown[] } }) {
+  for (const e of walkExprs(fn.def.body as never)) if (e.k === "Call") yield e;
+}
+const CHECK_SEVERITY: Record<string, "HIGH" | "MEDIUM" | "LOW"> = {
+  tuple_truthiness: "HIGH", html_via_helper: "MEDIUM", check_then_act: "LOW", write_before_check: "HIGH", field_mismatch: "LOW",
+  cross_tenant_target: "HIGH", stored_path_signed_url: "MEDIUM", verify_bypass: "HIGH", oauth_state: "MEDIUM", oauth_token_in_query: "MEDIUM",
+  firestore_rules: "LOW", google_api_key: "LOW",
+};
+const CHECK_RISK: Record<string, string> = {
+  tuple_truthiness: "上限・権限の判定が働かず、制限を超えた利用や操作が通ります。",
+  html_via_helper: "利用者のブラウザで任意のスクリプトが動き、ログイン情報の窃取などに使われます。",
+  check_then_act: "同時に要求すると、1回限りのはずの処理が2回実行されます。",
+  write_before_check: "拒否されるべき要求でも、プラン・権限の変更が残ります。",
+  field_mismatch: "削除・失効などの処理が対象を見つけられず、データが残ります。",
+  cross_tenant_target: "他の組織の連携（ボット）を使って送信できる可能性があります。",
+  stored_path_signed_url: "他人のファイルの署名付きURLを取得できる可能性があります。",
+  verify_bypass: "偽の通知で、課金状態・会員資格などが書き換えられる可能性があります。",
+  oauth_state: "ログインの乗っ取り（ログインCSRF）に使われる可能性があります。",
+  oauth_token_in_query: "トークンが履歴・ログから漏れ、アカウントに不正アクセスされる可能性があります。",
+  firestore_rules: "サーバー側で制限したデータを、クライアントから直接読まれる可能性があります。",
+  google_api_key: "制限のないキーは、他人に利用され課金や情報取得に使われる可能性があります。",
+};
 const APP_RISK: Record<string, string> = {
   unauth_route: "誰でも呼べる場合、データの削除・移動や内部情報の取得に使われます。",
   webhook_unverified: "偽の通知で、課金状態・会員資格・データが書き換えられる可能性があります。",
@@ -557,10 +582,11 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   let unsupported = 0;
   const coverage = { source: 0, noSourceRules: 0, parseFailed: 0, packageFiles: 0,
     unresolvedDependencies: 0, sbomWithoutPackages: 0, osvAdvisories: 0, nvdAdvisories: 0, pythonFlow: 0,
-    pythonRoutes: 0, pythonUnauthenticated: 0 };
+    pythonRoutes: 0, pythonUnauthenticated: 0, pythonUnparsed: 0 };
   let skippedRules = 0;
   // every Python source, for the checks that need the whole project (routes, auth, ownership)
   const pythonSources: { path: string; text: string }[] = [];
+  const rulesFiles: { path: string; text: string }[] = [];
   let unreadable = 0;
   let read = 0;
   let batchBytes = 0;
@@ -600,6 +626,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       if (incomplete.length < 100) incomplete.push({ path, reason: "読取失敗" });
       continue;
     }
+    if (/\.rules$/i.test(name)) { rulesFiles.push({ path, text: content }); continue; }
     const notParsed = (reason: string) => {
       unsupported++;
       if (incomplete.length < 100) incomplete.push({ path, reason });
@@ -812,7 +839,36 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
     incomplete.push({ path, reason: "時間上限で未処理" });
   }
   if (pythonSources.length) {
-    const app = analyzePythonApp(pythonSources);
+    // layers 2-3: call graph, function summaries, and the checks that need them
+    const graph = buildGraph(pythonSources);
+    const byLine = new Map<string, boolean>();
+    for (const fn of graph.fns.values()) {
+      const own = graph.summaries.get(fn.id)!;
+      const proves = own.checksAnyOwner || [...walkCalls(fn)].some((c) => {
+        const callee = graph.resolve(fn, fn.path, c);
+        return !!callee && graph.summaries.get(callee.id)!.checksAnyOwner;
+      });
+      byLine.set(`${fn.path}:${fn.def.line}`, proves);
+    }
+    coverage.pythonUnparsed = graph.unparsed;
+    if (graph.unparsedAt.length) {
+      const where = graph.unparsedAt.slice(0, 8).map((u) => `${u.path}:${u.line}`).join("、");
+      addRows({ ...item("Code", "解析できなかったコード（未確認）", "unknown",
+        `${graph.unparsed}か所の文を解析できませんでした（${where}${graph.unparsedAt.length > 8 ? " ほか" : ""}）。この部分は認証・所有者確認・データの流れを判定しておらず、問題が「ない」とは言えません。`,
+        "構文が正しいか（python -m py_compile で確認）を確かめてください。正しい構文なら Vulnix の解析の不足です。該当箇所は目視で確認してください。"),
+        location: graph.unparsedAt[0] });
+    }
+    const app = analyzePythonApp(pythonSources, (path, line) => byLine.get(`${path}:${line}`));
+    const deep = runChecks(graph, [...pythonSources, ...rulesFiles]);
+    addRows(...deep.map((f) => ({
+      ...item("Code", f.title, f.status, f.evidence, f.fix),
+      ...(f.fixCode ? { fixCode: f.fixCode } : {}),
+      ...(f.status === "action" ? { severity: CHECK_SEVERITY[f.rule] } : {}),
+      risk: CHECK_RISK[f.rule],
+      retest: "修正したフォルダを「修正後のフォルダを選ぶ」で選び直すと、同じ解析をもう一度行い、元の原因（データの流れ・確認の有無）が解消したかを判定します。実際に悪用できるかは、承認を得た検証環境での確認が必要です。",
+      location: { path: f.path, line: f.line },
+      ...(isTestPath(f.path) ? { testCode: true } : {}),
+    })));
     coverage.pythonRoutes = app.routes;
     coverage.pythonUnauthenticated = app.unauthenticated;
     addRows(...app.findings.map((f) => ({

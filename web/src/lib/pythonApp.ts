@@ -38,6 +38,8 @@ const HTTP = /^\s*@([A-Za-z_][\w.]*)\.(get|post|put|patch|delete|api_route|route
 const AUTH_NAME = /(current_?user|current_?admin|current_\w+|auth|admin|token|verif|require|session_user|api_?key|internal|secret|scheduler|cron|signature|permission|principal|member|owner|login|bearer|jwt|firebase|cloud_?tasks|oidc|guard|(?:^|_)user$|(?:^|_)account$|resolve_\w*(?:user|caller|identity|runner|device|principal|member)|identity)/i;
 const AUTH_CALL = /\b(?:[\w.]*verify\w*|authenticate\w*|require_\w+|check_\w*(?:auth|token|secret|signature|admin|key|internal|origin)\w*|validate_\w*(?:token|signature|secret)\w*|compare_digest|construct_event|verify_id_token|jwt\.decode|decode_(?:jwt|token)\w*|protected_origin|is_internal\w*|_?internal_auth\w*)\s*\(/i;
 const AUTH_RAISE = /HTTPException\s*\(\s*(?:status_code\s*=\s*)?(?:40[13]|status\.HTTP_40[13])/;
+/** A comparison of an owner-like field with the caller, written in the route itself (no names of helpers). */
+const OWN_COMPARE = /\b(?:owner\w*|uid|user_?id|account_?id|accountId|ownerId|ownerUid|ownerAccountId|created_?by|org_?id|tenant_?id)\b[^\n=!]{0,40}[!=]=|[!=]=\s*(?:current_)?user\w*\.(?:uid|id|account_?id)/i;
 const OWN_CHECK = /\b(?:\w*own(?:ed|er|s)\w*|ensure_\w+|check_\w*(?:access|owner|member|permission|perm|role)\w*|authorize\w*|can_\w+|has_\w*(?:access|permission|role)\w*|is_(?:owner|member|admin)\w*|assert_\w*(?:owner|access|member)\w*|_?resolve_\w*(?:session|owned|access)\w*|require_\w*(?:owner|member|role|access)\w*)\s*\(|\b(?:owner\w*|uid|user_?id|account_?id|accountId|ownerId|ownerUid|ownerAccountId|created_?by|org_?id|tenant_?id)\b[^\n=!]{0,40}[!=]=|[!=]=\s*(?:current_)?user\w*\.(?:uid|id|account_?id)/i;
 const PUBLIC_HINT = /^\/?(?:$|health|healthz|ready|readyz|live|livez|ping|metrics|version|status|docs|redoc|openapi|favicon|robots|sitemap|\.well-known|static|assets|public|webhooks?|callbacks?|oauth|auth|login|logout|signup|register|share|shares|s\/|p\/|invite|verify|apple-app-site-association)/i;
 const SENSITIVE_WORDS = /^(?:internal|admin|tasks?|cron|jobs?|cleanup|purge|reconcile|migrat\w*|nuke\w*|wipe|delete\w*|destroy|release|debug|test|dashboard|ops|backfill|maintenance|reset|impersonat\w*|sudo|grant)$/i;
@@ -142,7 +144,11 @@ function moduleName(path: string) {
 
 const lineAt = (text: string, index: number) => text.slice(0, index).split("\n").length;
 
-export function analyzePythonApp(files: PyFile[]): { findings: AppFinding[]; routes: number; unauthenticated: number } {
+/** Whether the route (or a project function it calls) proves an ownership / membership check,
+ * from what the code does (pyGraph summaries). Undefined when the route is not in the graph. */
+export type OwnershipProof = (path: string, line: number) => boolean | undefined;
+
+export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { findings: AppFinding[]; routes: number; unauthenticated: number } {
   const findings: AppFinding[] = [];
   const cleanedFiles = new Map(files.map((f) => [f.path, cleaned(f.text)]));
   const all = files.map((f) => cleanedFiles.get(f.path)!.join("\n"));
@@ -207,7 +213,10 @@ export function analyzePythonApp(files: PyFile[]): { findings: AppFinding[]; rou
         // the credential is a token the request carries (pairing, exchange, invite, unlock ...)
         const selfToken = /\b(?:req|body|payload|data)\.\w*(?:[Tt]oken|[Cc]ode)\b|\b\w*(?:token|code)\s*:\s*str\b/.test(route.params + route.body)
           && /hash|sha256|digest|lookup|\.where\(|\.get\(|verify|decode/i.test(route.body);
-        if (isHook && route.method !== "GET") {
+        // an OAuth / OIDC redirect back from the provider: the authorization code is exchanged with
+        // the provider over the server's own connection, which authenticates the result
+        const oauthReturn = /\bcode\b/.test(route.params) && /exchange\w*\(|token_endpoint|TOKEN_URL|oauth2?\/token|\/auth\/token|fetch_token\(|authorization_code/i.test(route.body);
+        if (isHook && route.method !== "GET" && !oauthReturn) {
           unauthRows.push({ rule: "webhook_unverified", status: "action", ...loc,
             title: "署名・送信元の検証が見つからない受信口（Webhook・コールバック）",
             evidence: `${route.method} ${full || route.route}（関数 ${route.func}）は認証の依存関係がなく、本文にも署名・共有秘密・送信元の検証が見つかりません。第三者が偽の通知を送れる可能性があります（静的解析。実証していません）。`,
@@ -238,13 +247,19 @@ export function analyzePythonApp(files: PyFile[]): { findings: AppFinding[]; rou
       const adminOnly = /\b(?:Depends|Security)\s*\(\s*[\w.]*admin\w*/i.test(route.decorator + route.params)
         || routerAdmin.get(route.router) === true;
       if (authed && !adminOnly) {
-        const ids = [...route.params.matchAll(/(\w+)\s*:\s*(?:str|int|UUID|uuid\.UUID)\b/g)].map((m) => m[1]).filter((n) => ID_NAME.test(n));
+        const ids = [...route.params.matchAll(/(\w+)\s*:\s*(?:str|int|UUID|uuid\.UUID)\b/g)].map((m) => m[1]).filter((n) => ID_NAME.test(n))
+          // a link token is the access right itself (unguessable capability), not a record id to protect
+          .filter((n) => !/token|secret/i.test(n));
         const bodyIds = [...route.body.matchAll(/\b(?:body|payload|req|data|request_body)\.(\w*(?:_id|Id))\b/g)].map((m) => `${m[0]}`);
         for (const id of [...new Set([...ids, ...bodyIds])]) {
           const esc = id.replace(/\./g, "\\.");
           const access = new RegExp(String.raw`\.(?:document|doc|get|child)\s*\(\s*(?:f["'][^"']*\{)?${esc}\b|find_one\s*\(\s*\{[^}]*\b${esc}\b|filter(?:_by)?\s*\([^)]*\b${esc}\b|get_object_or_404\s*\([^)]*\b${esc}\b|\.where\s*\([^)]*\b${esc}\b`);
           const hit = access.exec(route.body);
-          if (!hit || OWN_CHECK.test(route.body)) continue;
+          if (!hit) continue;
+          // with the call graph: a check counts only if the code really compares and refuses;
+          // without it (graph unavailable for this route) fall back to the textual comparison only
+          const proven = proves?.(route.path, route.line);
+          if (proven === true || (proven === undefined && OWN_COMPARE.test(route.body))) continue;
           // the record is looked up inside the caller's own account / user scope
           const hitLine = route.body.slice(route.body.lastIndexOf("\n", hit.index) + 1, route.body.indexOf("\n", hit.index) >>> 0);
           if (/\b(?:current_user|user|caller|identity|me)\.(?:uid|id|account_?id|accountId|org_?id)\b|\b(?:account_?id|uid|org_?id|tenant_?id)\s*[),]/.test(hitLine)) continue;

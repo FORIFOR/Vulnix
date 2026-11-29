@@ -103,7 +103,8 @@ async def set_state(note_id: str, user=Depends(get_current_user)):
 ${check}    ref.update({"state": 1})
 ` });
   assert.equal(rules(run(files("")), "idor").length, 1);
-  assert.equal(rules(run(files("    ensure_can_edit(ref.get(), user)\n")), "idor").length, 0);
+  // a helper whose body is not known proves nothing by its name alone
+  assert.equal(rules(run(files("    ensure_can_edit(ref.get(), user)\n")), "idor").length, 1);
   assert.equal(rules(run(files("    if ref.get().to_dict()['ownerUid'] != user.uid:\n        raise HTTPException(404)\n")), "idor").length, 0);
 });
 
@@ -193,7 +194,10 @@ async def ws(websocket: WebSocket):
 
 @router.post("/internal/runs/{run_id}:heartbeat")
 async def heartbeat(run_id: str, identity=Depends(resolve_runner_or_device)):
-    db.collection("runs").document(run_id).update({"t": 1}) if identity.owns(run_id) else None
+    run = db.collection("runs").document(run_id)
+    if run.get().to_dict()["ownerId"] != identity.id:
+        raise HTTPException(status_code=404)
+    run.update({"t": 1})
 ` });
   assert.equal(rules(r, "idor").length, 0);
   assert.equal(rules(r, "unauth_route").filter((f) => f.status === "action").length, 0);
@@ -212,7 +216,7 @@ def give_consent(body: ConsentIn, guardian: CurrentGuardian, db: Db):
   assert.equal(rules(r, "unauth_route").filter((f) => f.status === "action").length, 0);
 });
 
-test("a project helper named for ownership counts as the check", () => {
+test("a helper's name alone does not count as the ownership check", () => {
   const r = run({ "app/routes.py": `
 router = APIRouter()
 
@@ -221,5 +225,15 @@ def child_alerts(child_id: uuid.UUID, guardian=Depends(get_current_guardian), db
     owned_child(db, guardian, child_id)
     return db.scalars(select(Alert).where(Alert.child_id == child_id)).all()
 ` });
-  assert.equal(rules(r, "idor").length, 0);
+  assert.equal(rules(r, "idor").length, 1);
+  // with the call graph, the decision comes from what the helper does (see pyGraph tests)
+  const proven = analyzePythonApp([{ path: "app/routes.py", text: `
+router = APIRouter()
+
+@router.get("/children/{child_id}/alerts")
+def child_alerts(child_id: uuid.UUID, guardian=Depends(get_current_guardian), db=None):
+    owned_child(db, guardian, child_id)
+    return db.scalars(select(Alert).where(Alert.child_id == child_id)).all()
+` }], () => true);
+  assert.equal(proven.findings.filter((f) => f.rule === "idor").length, 0);
 });
