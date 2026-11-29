@@ -236,10 +236,11 @@ export function AssessmentTabs({ id }: { id: string }) {
             />
             )}
             <div className="min-w-0 space-y-4">
-              <Card>
+              {/* while running, the progress card at the top already lists the steps */}
+              {snap.state !== "running" && snap.state !== "paused" && <Card>
                 <h2 className="mb-3 text-sm font-semibold">進捗</h2>
                 <PhaseTimeline phases={snap.phases} />
-              </Card>
+              </Card>}
               <Card>
                 <h2 className="mb-2 text-sm font-semibold">診断許可</h2>
                 <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">

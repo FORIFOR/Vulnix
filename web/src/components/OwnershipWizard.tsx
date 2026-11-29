@@ -553,6 +553,12 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
             {method === "dns_txt" && dnsTxtAvailable && canRegister && ownershipTrafficMode !== "off" && (
               <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
                 <p>ドメインの設定でTXTレコードを追加してください。</p>
+                <ol className="list-decimal space-y-0.5 pl-5 text-zinc-600 dark:text-zinc-300">
+                  <li>ドメインを管理しているサービスの「DNS設定」画面を開きます。</li>
+                  <li>種類「TXT」のレコードを追加し、下の「名前」と「値」をそのまま貼り付けて保存します。</li>
+                  <li>数分から1時間ほど待ってから「確認する」を押します。</li>
+                </ol>
+                <p className="text-zinc-600 dark:text-zinc-300">設定画面が分からない場合は、「名前と値をまとめてコピー」してサイトの管理担当者に送ってください。</p>
                 <dl className="space-y-1.5">
                   <CopyRow label="名前" value={challenge.dns_txt_name} />
                   <CopyRow label="値" value={challenge.dns_txt_value} />
