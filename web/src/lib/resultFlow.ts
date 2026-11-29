@@ -10,8 +10,9 @@ export const ACTION_LABEL: Record<FindingAction, string> = {
   resolved: "再現せず（修正を確認）",
   reference: "参考情報",
 };
+// plain words: how much harm a finding can do if it is real
 export const SEVERITY_LABEL: Record<Severity, string> = {
-  critical: "重大", high: "高", medium: "中", low: "低", info: "情報",
+  critical: "影響 特大", high: "影響 大", medium: "影響 中", low: "影響 小", info: "参考",
 };
 // plain words for the chart; the finding cards keep the exact evidence terms
 const EVIDENCE_FLOW_LABEL: Record<EvidenceStatus, string> = {
@@ -57,7 +58,7 @@ export function resultFlow(rows: Finding[]) {
     const sev = SEVERITY_ORDER.includes(f.severity) ? f.severity : "info";
     const ev = EVIDENCE_ORDER.includes(f.evidence_status) ? f.evidence_status : "incomplete";
     const action = findingAction({ severity: sev, evidence_status: ev });
-    const sevName = `深刻度 ${SEVERITY_LABEL[sev]}`;
+    const sevName = SEVERITY_LABEL[sev];
     const evName = EVIDENCE_FLOW_LABEL[ev];
     const actName = ACTION_LABEL[action];
     add(sevName, { filter: { severity: sev }, depth: 1, color: COLORS[sev] });

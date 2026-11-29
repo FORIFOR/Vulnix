@@ -242,8 +242,13 @@ export function AssessmentTabs({ id }: { id: string }) {
                 <PhaseTimeline phases={snap.phases} />
               </Card>}
               <Card>
-                <h2 className="mb-2 text-sm font-semibold">診断許可</h2>
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                {/* for a real site, the permit is one plain line; its record stays one click away */}
+                <details open={!snap.is_external_service || undefined}>
+                <summary className="cursor-pointer text-sm font-semibold">
+                  診断許可{snap.is_external_service && <span className="ml-1 font-normal text-zinc-600 dark:text-zinc-300">
+                    {auth.status === "authorized" ? `：${auth.scope.hosts.join(", ")} の読み取りを許可済み` : "：未許可"}</span>}
+                </summary>
+                <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
                   <dt className="text-zinc-500">書面許可</dt><dd>{auth.ref}</dd>
                   <dt className="text-zinc-500">所有確認</dt><dd>{auth.ownership_verified ? "確認済み" : "未確認"}</dd>
                   <dt className="text-zinc-500">期間</dt><dd>{fmtTime(auth.not_before)} 〜 {fmtTime(auth.not_after)}</dd>
@@ -253,6 +258,7 @@ export function AssessmentTabs({ id }: { id: string }) {
                   <dt className="text-zinc-500">ポート</dt><dd>{auth.scope.ports.join(", ")}</dd>
                   <dt className="text-zinc-500">許可操作</dt><dd>{snap.is_external_service && (multiTenant || snap.real_site_read_only) ? "ページの読み取りのみ" : auth.allowed_actions.join(", ")}</dd>
                 </dl>
+                </details>
               </Card>
               {snap.defense_comparison && (
                 <Card className="border-emerald-300 dark:border-emerald-800">

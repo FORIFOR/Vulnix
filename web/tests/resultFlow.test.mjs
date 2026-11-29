@@ -24,7 +24,7 @@ test("every finding flows through each column once", () => {
   const into = (depth) => flow.links.filter((l) => flow.nodes.find((n) => n.name === l.target).depth === depth)
     .reduce((sum, l) => sum + l.value, 0);
   assert.deepEqual([into(1), into(2), into(3)], [3, 3, 3]);
-  const high = flow.links.find((l) => l.source === "深刻度 高" && l.target === "設定を確認（悪用は未確認）");
+  const high = flow.links.find((l) => l.source === "影響 大" && l.target === "設定を確認（悪用は未確認）");
   assert.deepEqual([high.value, high.filter], [2, { severity: "high", evidence: "detected" }]);
 });
 

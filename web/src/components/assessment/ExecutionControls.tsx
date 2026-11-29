@@ -51,7 +51,7 @@ export function ExecutionControls({ snap, onUpdate, refetch }: {
           <summary className="cursor-pointer">
             <span className="font-semibold">診断内容と許可範囲</span>
             <span className="ml-2 break-all text-zinc-600 group-open:hidden dark:text-zinc-400">
-              {snap.target_url ?? snap.asset.name} ・ 公開ページの読み取りのみ
+              <span className="hidden sm:inline">{snap.target_url ?? snap.asset.name} ・ </span>公開ページの読み取りのみ
               {snap.authorization.status === "authorized" && snap.authorization.not_after > 0 &&
                 ` ・ 期限 ${new Date(snap.authorization.not_after * 1000).toLocaleDateString("ja-JP")}`}
             </span>
