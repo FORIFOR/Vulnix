@@ -15,7 +15,9 @@ const ACTION_TONE: Record<string, string> = {
 };
 
 /** Results at a glance: how the findings split by severity, evidence and what to do. */
-export function ResultFlow({ rows, assessmentId, state }: { rows: Finding[]; assessmentId: string; state: string }) {
+export function ResultFlow({ rows, assessmentId, state, target, external }: {
+  rows: Finding[]; assessmentId: string; state: string; target: string; external: boolean;
+}) {
   const router = useRouter();
   const flow = useMemo(() => resultFlow(rows), [rows]);
   const first = useMemo(() => priorityFindings(rows), [rows]);
@@ -48,7 +50,9 @@ export function ResultFlow({ rows, assessmentId, state }: { rows: Finding[]; ass
       <div className="flex flex-wrap items-end justify-between gap-3 border-b border-zinc-100 px-4 py-3 sm:px-5 dark:border-zinc-800">
         <div>
           <h2 className="text-base font-semibold">診断結果</h2>
-          <p className="text-xs text-zinc-500">{state === "completed" ? "今回の確認範囲で見つかった問題です。" : "診断中の暫定結果です。"}図の帯や項目を押すと、該当する問題だけを表示します。</p>
+          <p className="break-all text-xs text-zinc-500">
+            {target}{external ? " ・ 公開ページの読み取りで確認" : ""}{state === "completed" ? "" : " ・ 診断中の暫定結果"}
+          </p>
         </div>
         <Link href="?tab=intelligence" scroll={false} className="text-xs font-semibold underline underline-offset-2">詳しい分析を見る →</Link>
       </div>
@@ -68,26 +72,37 @@ export function ResultFlow({ rows, assessmentId, state }: { rows: Finding[]; ass
           </div>
         ))}
       </dl>
-      <div className="px-2 pt-2 sm:px-4">
-        <IntelligenceChart option={option} onItem={onItem} className="h-64 sm:h-72"
+      <div className="grid lg:grid-cols-[minmax(0,1fr)_22rem]">
+      <div className="min-w-0 px-2 pt-2 sm:px-4">
+        <IntelligenceChart option={option} onItem={onItem} className="h-56 sm:h-64"
           label={`問題${flow.total}件を、深刻度、確認の状況、対応の目安に分けた図`} />
+        <p className="px-2 pb-2 text-[11px] text-zinc-500">図の帯や項目を押すと、該当する問題だけを下に表示します。</p>
       </div>
-      {first.length > 0 && <div className="border-t border-zinc-100 px-4 py-3 sm:px-5 dark:border-zinc-800">
+      {first.length > 0 && <div className="border-t border-zinc-100 px-4 py-3 sm:px-5 lg:border-l lg:border-t-0 dark:border-zinc-800">
         <h3 className="mb-2 text-sm font-semibold">まず修正する項目</h3>
         <ol className="space-y-2">
           {first.map((f, i) => (
-            <li key={f.id} className="vx-rise flex items-center gap-3 rounded-xl border border-zinc-200 p-2.5 dark:border-zinc-800" style={{ animationDelay: `${i * 60}ms` }}>
-              <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${ACTION_TONE[findingAction(f)]}`}>
-                深刻度 {SEVERITY_LABEL[f.severity]}
-              </span>
-              <span className="line-clamp-2 min-w-0 flex-1 text-sm font-medium">{f.title}</span>
-              <Link href={`/findings/${f.id}?a=${assessmentId}`} className="shrink-0 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-zinc-700 dark:bg-white dark:text-zinc-900">
+            <li key={f.id} className={`vx-rise rounded-xl border p-2.5 ${i === 0 ? "border-zinc-900 dark:border-white" : "border-zinc-200 dark:border-zinc-800"}`} style={{ animationDelay: `${i * 60}ms` }}>
+              <div className="flex items-start gap-2">
+                <span className={`mt-0.5 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${ACTION_TONE[findingAction(f)]}`}>
+                  {SEVERITY_LABEL[f.severity]}
+                </span>
+                <span className="min-w-0 flex-1 text-sm font-medium leading-snug">{f.title}</span>
+              </div>
+              <Link href={`/findings/${f.id}?a=${assessmentId}`} className="mt-2 inline-flex rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-zinc-700 dark:bg-white dark:text-zinc-900">
                 原因と直し方 →
               </Link>
             </li>
           ))}
         </ol>
       </div>}
+      {first.length === 0 && <div className="border-t border-zinc-100 px-4 py-3 text-sm text-zinc-600 lg:border-l lg:border-t-0 dark:border-zinc-800 dark:text-zinc-300">
+        すぐに修正が必要な問題は見つかっていません。下の一覧で、確認が必要な項目と参考情報を確認してください。
+      </div>}
+      </div>
+      {external && <p className="border-t border-zinc-100 px-4 py-2 text-[11px] leading-relaxed text-zinc-500 sm:px-5 dark:border-zinc-800">
+        未確認のこと：ログイン後の画面と権限、組織の分離、サーバー内部の設定、依存関係。公開ページだけでは判断できないため、問題が無いことを意味しません。
+      </p>}
     </section>
   );
 }

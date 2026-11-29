@@ -189,7 +189,8 @@ export function AssessmentTabs({ id }: { id: string }) {
         )}
 
         <RunProgress snap={snap} />
-        {tab === "findings" && <div className="mb-4"><ResultFlow rows={intelligence.rows} assessmentId={snap.id} state={snap.state} /></div>}
+        {tab === "findings" && <div className="mb-4"><ResultFlow rows={intelligence.rows} assessmentId={snap.id} state={snap.state}
+          target={snap.target_url ?? snap.asset.name} external={Boolean(snap.is_external_service)} /></div>}
         {snap.is_external_service && <RealServicePanel snap={snap} onUpdate={setSnap} />}
 
         {tab !== "intelligence" && <EvidenceOverview snap={{ ...snap, evidence_summary: intelligence.evidence }} selected={tab === "findings" ? evidenceFilter : "all"} />}

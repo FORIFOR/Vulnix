@@ -145,7 +145,8 @@ def main() -> None:
             user_page.get_by_label("診断するサイトのURL").fill(target)
             user_page.get_by_role("button", name="所有確認へ").click()
             chooser = user_page.get_by_role("dialog")
-            expect(chooser.get_by_role("radio", name="Google", exact=True)).to_be_disabled()
+            # Google is not configured here, so it is not offered at all
+            expect(chooser.get_by_role("radio", name="Google", exact=True)).to_have_count(0)
             if args.preapproved:
                 expect(chooser.get_by_role("radio", name="DNS", exact=True)).to_be_checked()
                 expect(chooser.get_by_role("button", name="管理者に所有確認の許可を依頼する")).to_have_count(0)

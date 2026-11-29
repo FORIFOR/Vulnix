@@ -134,6 +134,8 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
   const [targetUrl, setTargetUrl] = useState<string>((initialAsset as { target_url?: string } | undefined)?.target_url ?? "");
   const prohibited = FALLBACK_PROHIBITED;
   const methodEnv = { googleOwnership, fileProof: supportsFileProof(url), dnsTxtAvailable };
+  // only what this installation can check for this URL is offered at all
+  const supportedCards = METHOD_CARDS.filter((option) => methodSupported(option.id, methodEnv));
   // nothing checkable: the cards are all disabled, the state still needs a value
   const recommendedMethod: Method = recommendedOwnershipMethod(methodEnv) ?? "well_known";
   const [method, setMethod] = useState<Method>(recommendedMethod);
@@ -469,12 +471,18 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 所有確認と診断内容への同意が完了するまで、診断は開始しません。</p>
               <p className="mt-1">下の方法から1つ選び、表示される確認情報をサイトやドメインの設定に追加して「確認する」を押してください。分からない場合は、サイトの管理を担当している人にこの画面を見せてください。</p>
             </details>
-            <fieldset className="space-y-2">
+            {supportedCards.length === 0 && (
+              <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+                <p className="font-semibold">この環境で使える所有確認の方法がありません</p>
+                <p className="mt-1">確認用ファイルはHTTPSの標準ポート（https://〜、ポート指定なし）のサイトでのみ使えます。DNSとGoogleでの確認は、この環境では運営者が有効にしていません。</p>
+                <p className="mt-1">HTTPSのURLで登録し直すか、この組織の管理者（または運営者）に「Googleでの所有確認」か「DNSでの所有確認」を有効にするよう依頼してください。</p>
+              </div>
+            )}
+            {supportedCards.length > 0 && <fieldset className="space-y-2">
               <legend className="mb-2 font-semibold">所有確認の方法を選ぶ</legend>
-              <div className="grid gap-2 sm:grid-cols-3">
-                {METHOD_CARDS.map((option) => {
-                  const notConfigured = !methodSupported(option.id, methodEnv);
-                  const unavailable = notConfigured || (preapproved && !managed && !!availableMethods && !availableMethods.includes(option.id));
+              <div className={`grid gap-2 ${supportedCards.length === 1 ? "" : supportedCards.length === 2 ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+                {supportedCards.map((option) => {
+                  const unavailable = (preapproved && !managed && !!availableMethods && !availableMethods.includes(option.id));
                   return <label key={option.id} className={`rounded-xl border p-3 ${method === option.id ? "border-zinc-900 bg-zinc-50 dark:border-white dark:bg-zinc-800" : "border-zinc-200 dark:border-zinc-700"}`}>
                     <span className="flex items-center gap-2 font-semibold">
                       <input type="radio" name="own-method" aria-label={option.name} checked={method === option.id} disabled={unavailable}
@@ -484,13 +492,10 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                     <span className="mt-1 block text-zinc-600 dark:text-zinc-300">{option.hint}</span>
                     {option.id === recommended && <span className="mt-1 block font-medium text-emerald-700 dark:text-emerald-300">おすすめ</span>}
                     {preapproved && !managed && availableMethods && !availableMethods.includes(option.id) && <span className="mt-1 block text-zinc-600 dark:text-zinc-300">この対象では現在利用できません</span>}
-                    {option.id === "google_search_console" && notConfigured && <Link className="mt-1 block underline" href="/settings#ownership-google">未設定・設定状況を確認</Link>}
-                    {option.id === "well_known" && notConfigured && <span className="mt-1 block">HTTPSの標準ポートが必要です。</span>}
-                    {option.id === "dns_txt" && notConfigured && <span className="mt-1 block">この環境では利用できません。</span>}
                   </label>;
                 })}
               </div>
-            </fieldset>
+            </fieldset>}
             {verifyDetail && <p role="status" className="rounded-lg bg-amber-50 p-3 dark:bg-amber-950/40">{verifyDetail}</p>}
             {preapproved && !managed && <div role="status" className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-700">
               {permission?.stopped ? "緊急停止中です。運用担当者に確認してください。"
@@ -560,7 +565,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 }}>{copiedDns ? "名前と値をコピーしました" : "名前と値をまとめてコピー"}</button>
               </div>
             )}
-            {!preapproved && <details className="space-y-2">
+            {!preapproved && fileAvailable && <details className="space-y-2">
               <summary className="cursor-pointer text-sm">その他の確認方法</summary>
               <label className="block"><input type="radio" name="own-method" checked={method === "meta_tag"}
                 disabled={!fileAvailable} onChange={() => setMethod("meta_tag")} /> HTMLに確認タグを追加</label>

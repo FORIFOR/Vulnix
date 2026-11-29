@@ -44,9 +44,19 @@ export function ExecutionControls({ snap, onUpdate, refetch }: {
   return (
     <div className="flex flex-wrap items-center gap-2">
       {snap.is_external_service && !live && (
-        <div aria-label="診断内容と許可範囲" className="w-full rounded-lg border border-zinc-200 p-2 text-xs dark:border-zinc-800">
-          <p className="font-semibold">診断内容と許可範囲</p>
-          <p className="break-all">{snap.target_url ?? snap.asset.name}</p>
+        // open before the first run (it is what the start button agrees to); folded once
+        // there are results, which matter more than the permit details
+        <details key={snap.state === "idle" ? "review" : "done"} open={snap.state === "idle"} aria-label="診断内容と許可範囲"
+          className="group w-full rounded-lg border border-zinc-200 px-2 py-1.5 text-xs dark:border-zinc-800">
+          <summary className="cursor-pointer">
+            <span className="font-semibold">診断内容と許可範囲</span>
+            <span className="ml-2 break-all text-zinc-600 group-open:hidden dark:text-zinc-400">
+              {snap.target_url ?? snap.asset.name} ・ 公開ページの読み取りのみ
+              {snap.authorization.status === "authorized" && snap.authorization.not_after > 0 &&
+                ` ・ 期限 ${new Date(snap.authorization.not_after * 1000).toLocaleDateString("ja-JP")}`}
+            </span>
+          </summary>
+          <p className="mt-1 break-all">{snap.target_url ?? snap.asset.name}</p>
           <dl className="mt-1 space-y-1">
             <div><dt className="inline font-semibold">開始すると確認すること</dt><dd className="ml-2 inline">許可された公開ページの読み取り、HTTPS、セキュリティ設定、Cookieの属性、公開情報から分かるCVE候補</dd></div>
             {snap.optional_status_scope && <div><dt className="inline font-semibold">条件付きの追加確認</dt><dd className="ml-2 inline">許可済みのApache状態ページを、初回応答と実行条件がそろったときに最大1回読み取ります。</dd></div>}
@@ -59,7 +69,7 @@ export function ExecutionControls({ snap, onUpdate, refetch }: {
           {snap.authorization.status === "authorized" && snap.authorization.not_after > 0 && <p>
             許可の期限 {new Date(snap.authorization.not_after * 1000).toLocaleString("ja-JP")}
           </p>}
-        </div>
+        </details>
       )}
       {snap.state === "idle" && (
         <button disabled={!canStart} onClick={() => run("/start")}
