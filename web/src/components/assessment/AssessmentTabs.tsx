@@ -285,7 +285,7 @@ export function AssessmentTabs({ id }: { id: string }) {
                   </ul>
                 </Card>
               )}
-              {snap.run_history && <RunHistoryCard runs={snap.run_history} />}
+              {snap.run_history && snap.run_history.length > 0 && <RunHistoryCard runs={snap.run_history} />}
               {hist && !snap.run_history && (
                 <Card>
                   <h2 className="mb-2 text-sm font-semibold">前回診断との履歴比較{hist.demo_fixture ? "（架空のデモ履歴）" : ""}</h2>
