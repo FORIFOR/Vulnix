@@ -18,8 +18,8 @@ const packages = source("projectPackages", {
   "@renovatebot/pep440": import.meta.resolve("@renovatebot/pep440"),
 });
 const flow = source("pythonFlow", {});
-const { scanProject, limits } = await import(source("projectDefense", {
-  "./quickDefense": quick, "./projectPackages": packages, "./runtimePlan": source("runtimePlan", {}), "./pythonFlow": flow, "./fixPatch": source("fixPatch", { "./pythonFlow": flow }), typescript: import.meta.resolve("typescript"),
+const { scanProject, limits, classifyPath } = await import(source("projectDefense", {
+  "./quickDefense": quick, "./projectPackages": packages, "./runtimePlan": source("runtimePlan", {}), "./pythonFlow": flow, "./fixPatch": source("fixPatch", { "./pythonFlow": flow }), "./pythonApp": source("pythonApp", {}), typescript: import.meta.resolve("typescript"),
   yaml: import.meta.resolve("yaml"),
 }));
 const fixture = (path, contents) => ({ path: `project/${path}`, file: new File([contents], path.split("/").at(-1)) });
@@ -312,4 +312,13 @@ test("Claude Code: an allow-everything rule is reported as found, its real effec
   assert.match(withDeny.evidence, /拒否・確認のルールもありますが/);
   assert.equal((await agent({ permissions: { defaultMode: "bypassPermissions" } })).status, "action");
   assert.equal((await agent({ permissions: { allow: ["Bash(npm run test:*)"] } })).status, "unknown");
+});
+
+test("reference copies of other code are not diagnosed as the product", () => {
+  assert.equal(classifyPath("proj/docs/spec/_zip-source/app/api/routes.py"), null);
+  assert.equal(classifyPath("proj/docs/spec/_zip-source/requirements.txt"), null);
+  assert.equal(classifyPath("proj/vendored/lib/x.py"), null);
+  assert.equal(classifyPath("proj/docs/example/requirements.txt"), null);
+  assert.notEqual(classifyPath("proj/app/routes/tasks.py"), null);
+  assert.notEqual(classifyPath("proj/requirements.txt"), null);
 });

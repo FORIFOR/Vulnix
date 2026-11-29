@@ -10,8 +10,9 @@ import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/useSession";
 import { catalogSources, osvSources, type CatalogSource } from "@/lib/catalogUpdate";
 import type { ScanProgress } from "@/lib/projectDefense";
-import { readCatalogCache, type CatalogFailure } from "@/lib/catalogCache";
+import { importLocalOsvArchive, readCatalogCache, type CatalogFailure } from "@/lib/catalogCache";
 import { advisorySeverityLabels, groupDependencyFindings, sortByAdvisorySeverity } from "@/lib/resultPresentation";
+import { scanDiff } from "@/lib/scanDiff";
 import { categories, categoryLabels, checkControls, checkCves, demoEvidence, labels, record, type FixCandidate } from "@/lib/quickDefense";
 
 const button = "rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium dark:border-zinc-700";
@@ -50,11 +51,14 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
   const [mode, setMode] = useState<"local" | "demo">("local");
   const [report, setReport] = useState<ProjectReport | null>(null);
   const [results, setResults] = useState<ReturnType<typeof checkControls> | null>(null);
+  // the last local result, kept when the folder is picked again ("修正後のフォルダを選ぶ")
+  const [previous, setPrevious] = useState<{ rows: NonNullable<typeof results>; folder: string } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const { session } = useSession();
   const signedIn = !!session;
   const [statusFilter, setStatusFilter] = useState<keyof typeof labels | null>(null);
+  const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [ended, setEnded] = useState<"timeout" | "cancelled" | null>(null);
   const running = useRef<(() => void) | null>(null);
@@ -196,8 +200,12 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
   const statusLabel = (status: keyof typeof labels) => mode === "local" && status === "confirmed" ? "設定・コードを確認" : labels[status];
   const visible = useMemo(() => results && sortByAdvisorySeverity(results.filter((row) => selected.has(row.category))),
     [results, selected]);
-  const shown = useMemo(() => visible && statusFilter ? visible.filter((row) => row.status === statusFilter) : visible ?? [],
-    [visible, statusFilter]);
+  // findings in the app's own code lead (CVEs follow, still in advisory-severity order)
+  const shown = useMemo(() => {
+    const rows = (visible ?? []).filter((row) => (!statusFilter || row.status === statusFilter)
+      && (!categoryFilter || row.category === categoryFilter));
+    return [...rows.filter((row) => row.category === "Code"), ...rows.filter((row) => row.category !== "Code")];
+  }, [visible, statusFilter, categoryFilter]);
   const dependencyGroups = useMemo(() => visible ? groupDependencyFindings(visible) : [], [visible]);
 
   return (
@@ -226,6 +234,8 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             const list = event.target.files;
             // files the scan never reads (images, generated reports) only have their names checked
             const tooMany = (list?.length ?? 0) > 200000;
+            if (results && mode === "local" && files.length)
+              setPrevious({ rows: results, folder: files[0].webkitRelativePath.split("/")[0] || "前回のフォルダ" });
             setFiles(!tooMany && list ? Array.from(list) : []);
             setReport(null);
             setResults(null);
@@ -315,6 +325,20 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
               {entry.publishedAt && ` ／ 提供元更新 ${new Date(entry.publishedAt).toLocaleString()}`}
             </p>)}
           </details>}
+          <label className="block">保存済みのOSVアーカイブ（npm・PyPI・Go の all.zip）を読み込む（通信しません）
+            <input type="file" accept=".zip,application/zip" disabled={busy || updating} className="mt-1 block w-full" onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (!file) return;
+              setUpdating(true);
+              setRefreshErrors([]);
+              setError("");
+              void importLocalOsvArchive(file, (source, count) => setUpdateProgress({ source, count }))
+                .then(async () => { setOfficial(await readCatalogCache()); setResults(null); setReport(null); })
+                .catch((e: unknown) => setError(`OSVアーカイブを読み込めませんでした：${e instanceof Error ? e.message : "形式を確認してください"}`))
+                .finally(() => { setUpdating(false); setUpdateProgress(null); });
+            }} />
+          </label>
           <label className="block">NVD・OSVのJSONを手動で読み込む
             <input type="file" accept=".json" disabled={busy || updating} className="mt-1 block w-full" onChange={(event) => {
               const file = event.target.files?.[0];
@@ -349,6 +373,18 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
           {visible.some((row) => row.testCode) && `（うちテスト用コード ${visible.filter((row) => row.testCode).length}件。一覧の後ろに分けて表示）`}</p>
         <StatusBar rows={visible} label={statusLabel} active={statusFilter}
           onSelect={(key) => { setStatusFilter(key === statusFilter ? null : key); setDisplay(100); }} />
+        <div role="group" aria-label="種類で絞り込む" className="flex flex-wrap gap-2 text-sm">
+          {[null, ...categories].map((category) => {
+            const count = category ? visible.filter((row) => row.category === category).length : visible.length;
+            if (category && !count) return null;
+            const active = categoryFilter === category;
+            return <button key={category ?? "all"} type="button" aria-pressed={active}
+              onClick={() => { setCategoryFilter(category); setDisplay(100); }}
+              className={`rounded-full border px-3 py-1 ${active ? "border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-900" : "border-zinc-300 dark:border-zinc-700"}`}>
+              {category ? categoryLabels[category as keyof typeof categoryLabels] : "すべて"} {count}件
+            </button>;
+          })}
+        </div>
         {report && <p className="text-sm">
           {report.scanProgress.batches}バッチで処理。
           {report.read}ファイルの読取を試行。対象外 {report.skipped}件 ／ ファイル上限 {report.omitted}件 ／
@@ -364,7 +400,10 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
           <summary>検査が完了しなかったファイル（最大100件）</summary>
           <ul>{report.incomplete.map(({ path, reason }) => <li key={path}><bdi>{path}</bdi> ／ {reason}</li>)}</ul>
         </details>}
-        <p className="text-sm">ファイルをまたぐソース解析は対象外です。</p>
+        <p className="text-sm">{report?.coverage.pythonRoutes
+          ? `Python の Web ルート ${report.coverage.pythonRoutes}件を、ファイルをまたいで（ルーター・登録時の依存関係・認証用の関数・所有者の確認）解析しました。認証が見つからないルートは ${report.coverage.pythonUnauthenticated}件です。呼び出した関数の中身までは追っていないため、関数の中で確認している場合も「確認が見つからない」と表示されることがあります。`
+          : "ファイルをまたぐソース解析は対象外です。"}</p>
+        {previous && mode === "local" && <ScanComparison previous={previous} current={visible} />}
         {report?.catalogIncomplete && <p role="alert">公式カタログを最後まで照合できませんでした。照合上限・時間上限または保存領域を確認してください。</p>}
         <p className="text-sm">{mode === "local" ? "設定を確認した項目の実行時の防御は未確認です。各項目の再検証方法を確認してください。" : "この結果は模擬入力に基づきます。"}</p>
         {mode === "local" && <a href="#runtime-defense" className="text-sm underline">実行時の防御確認へ</a>}
@@ -392,9 +431,9 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             </li>)}
           </ul>
         </details>}
-        <p className="text-sm">個別結果は勧告の重大度順です（Critical → High → Medium → Low → 重大度不明）。対象サービスでの実際の影響は未確認です。</p>
+        <p className="text-sm">個別結果は、アプリのコードの指摘を先に、続いて既知の脆弱性を勧告の重大度順（Critical → High → Medium → Low → 重大度不明）に並べています。対象サービスでの実際の影響は未確認です。</p>
         {shown.slice(0, display).map((row, index) => <details key={index} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-          <summary className="cursor-pointer font-medium">{row.testCode && <span className="mr-1 rounded bg-zinc-100 px-1.5 py-0.5 text-xs font-normal text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">テスト用コード</span>}{categoryLabels[row.category as keyof typeof categoryLabels] ?? row.category} ／ {row.title} ／ {statusLabel(row.status)}{row.severity && ` ／ 勧告の重大度 ${advisorySeverityLabels[row.severity]}`}</summary>
+          <summary className="cursor-pointer font-medium">{row.testCode && <span className="mr-1 rounded bg-zinc-100 px-1.5 py-0.5 text-xs font-normal text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">テスト用コード</span>}{categoryLabels[row.category as keyof typeof categoryLabels] ?? row.category} ／ {row.title} ／ {statusLabel(row.status)}{row.severity && (row.category === "Code" ? ` ／ 危険度の目安 ${advisorySeverityLabels[row.severity]}` : ` ／ 勧告の重大度 ${advisorySeverityLabels[row.severity]}`)}</summary>
           <dl className="mt-2 space-y-1 break-words text-sm">
             {(row.locations?.length || row.location) && <><dt className="font-semibold">修正箇所</dt>
               {(row.locations ?? (row.location ? [row.location] : [])).map((location, i) => <dd key={i} className="font-mono">
@@ -403,11 +442,15 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
                 {!!location.fixed?.length && <span> ／ 勧告の修正版 {location.fixed.join("・")}</span>}
               </dd>)}</>}
             <dt className="font-semibold">重大度</dt><dd>{row.severity
-              ? `${advisorySeverityLabels[row.severity]}（勧告の評価。対象サービスでの影響は未確認）`
+              ? row.category === "Code"
+                ? `${advisorySeverityLabels[row.severity]}（規則ごとの目安。実際に悪用できるかは未確認）`
+                : `${advisorySeverityLabels[row.severity]}（勧告の評価。対象サービスでの影響は未確認）`
               : "重大度不明。危険性と実際の利用条件を確認してください。"}</dd>
             <dt className="font-semibold">原因・根拠</dt><dd>{row.evidence}</dd>
             <dt className="font-semibold">危険性</dt><dd>{row.risk}</dd>
             <dt className="font-semibold">修正方法</dt><dd>{row.fix}</dd>
+            {row.fixCode && <dd><p className="mt-1 text-xs font-semibold text-zinc-600 dark:text-zinc-300">修正コードの例（自動では適用しません。名前は実際のコードに合わせてください）</p>
+              <pre className="mt-1 overflow-x-auto rounded-lg bg-zinc-950 p-3 text-xs leading-relaxed text-zinc-100"><code>{row.fixCode}</code></pre></dd>}
             <dt className="font-semibold">再検証方法</dt><dd>{row.retest}</dd>
           </dl>
           {row.patch && <PatchView patch={row.patch} />}
@@ -498,4 +541,25 @@ function PatchView({ patch }: { patch: FixCandidate }) {
     </ul>
     <p className="text-xs text-zinc-600 dark:text-zinc-400">差分はファイル単位です（同じファイルにある他の項目の修正も含みます）。元のフォルダは変更していません。</p>
   </div>;
+}
+
+/** Re-scan after a fix: which findings no longer match, which are new, which remain. */
+function ScanComparison({ previous, current }: { previous: { rows: { category: string; title: string; status: string; location?: { path: string } }[]; folder: string };
+  current: { category: string; title: string; status: string; location?: { path: string } }[] }) {
+  const diff = scanDiff(previous.rows, current);
+  const list = (rows: typeof diff.gone) => <ul className="mt-1 space-y-0.5">{rows.slice(0, 30).map((row, i) =>
+    <li key={i} className="break-all"><span className="font-medium">{row.title}</span>{row.location && <span className="text-zinc-500"> ／ <bdi>{row.location.path}</bdi></span>}</li>)}
+    {rows.length > 30 && <li className="text-zinc-500">ほか {rows.length - 30}件</li>}</ul>;
+  return <section aria-label="前回の診断との比較" className="space-y-2 rounded-2xl border border-zinc-200 bg-white p-4 text-sm dark:border-zinc-800 dark:bg-zinc-900">
+    <div className="flex flex-wrap items-end justify-between gap-2">
+      <h3 className="text-base font-semibold">前回の診断との比較（{previous.folder} → 今回）</h3>
+      <p className="tabular-nums">対策が必要 前回 <b className="text-lg">{diff.before}</b>件 → 今回 <b className="text-lg">{diff.after}</b>件</p>
+    </div>
+    <p className="text-xs text-zinc-500">同じ規則・同じファイルの指摘どうしを比べています（行番号の変化は無視）。「検出されなくなった」は今回の規則で見つからなかったという意味で、問題が無いことの保証ではありません。</p>
+    <div className="grid gap-3 sm:grid-cols-3">
+      <div><h4 className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">検出されなくなった（{diff.gone.length}件）</h4>{list(diff.gone)}</div>
+      <div><h4 className="text-xs font-semibold text-red-700 dark:text-red-300">新しく検出（{diff.added.length}件）</h4>{list(diff.added)}</div>
+      <div><h4 className="text-xs font-semibold text-amber-700 dark:text-amber-300">引き続き検出（{diff.kept.length}件）</h4>{list(diff.kept)}</div>
+    </div>
+  </section>;
 }

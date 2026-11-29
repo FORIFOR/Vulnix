@@ -1,4 +1,5 @@
 import type { CatalogSource } from "./catalogUpdate";
+import { osvArchiveStream } from "./osvArchive";
 
 const manifests = "catalog-manifests";
 const records = "catalog-records";
@@ -264,4 +265,34 @@ export async function findCatalogRecords(packageKeys: string[], cpeKeys: string[
     }
     return matches(false);
   } finally { db.close(); }
+}
+
+/** Store an OSV archive (all.zip) that is already on this computer, read without network
+ * access, exactly as an official update would store it. Returns its ecosystem and count. */
+export async function importLocalOsvArchive(file: File, onProgress: (source: CatalogSource, count: number) => void) {
+  if (!navigator.locks) throw new Error("catalog browser lock unavailable");
+  return navigator.locks.request("vulnix-catalog-refresh", { ifAvailable: true }, async (lock) => {
+    if (!lock) throw new Error("catalog already updating");
+    const { ecosystem, stream } = await osvArchiveStream(file);
+    const source = ecosystem as CatalogSource;
+    const db = await database();
+    try {
+      const generation = crypto.randomUUID();
+      const old = await result<CatalogManifest | undefined>(db.transaction(manifests).objectStore(manifests).get(source));
+      await removeStaged(db, source, old?.generation);
+      try {
+        const metadata = await importStream(db, source, generation, stream, onProgress);
+        const tx = db.transaction(manifests, "readwrite");
+        const done = committed(tx);
+        tx.objectStore(manifests).put(metadata);
+        await done;
+        await removeStaged(db, source, generation).catch(() => {});
+        return { source, count: metadata.count };
+      } catch (error) {
+        // keep the catalog that was stored before; drop only what this import staged
+        await removeStaged(db, source, old?.generation).catch(() => {});
+        throw error;
+      }
+    } finally { db.close(); }
+  });
 }

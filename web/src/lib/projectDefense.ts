@@ -3,6 +3,7 @@ import { parseAllDocuments } from "yaml";
 import { inspectRuntimeFile, type PlannedCheck } from "./runtimePlan";
 import { pythonFlow, type PythonFlowKind } from "./pythonFlow";
 import { generateFixes } from "./fixPatch";
+import { analyzePythonApp, RULE_SEVERITY } from "./pythonApp";
 
 // fix methods checked on the sample apps with real Flask (tests/fixtures/fix_eval, CI web job)
 const SAMPLE_VERIFIED = new Set(["redirect", "path", "sql", "command", "xss"]);
@@ -39,6 +40,9 @@ export function classifyPath(path: string) {
   if (name === "settings.json" && parts.length === 2 && parts[1] === ".claude") return { name, priority: 0 };
   if (parts.slice(1).some((part) => excluded.test(part)) ||
       excluded.test(name) || /(?:secret|credential|private.?key)|(?:\.min\.|\.generated\.)/i.test(name)) return null;
+  // reference copies of other code (docs/, vendored snapshots) are not the product's own source
+  if (parts.slice(1).some((part) => /^(?:_zip-source|third_party|vendored)$/i.test(part))) return null;
+  if ((source.test(name) || artifact.test(name)) && parts.slice(1).some((part) => /^(?:docs?|examples?)$/i.test(part))) return null;
   if (sbomName.test(name) || artifact.test(name) || /\.(?:ya?ml|tf\.json|tf)$/i.test(name)) return { name, priority: 0 };
   if (source.test(name)) return { name, priority: /auth|access|db|sql|xml|render|route|handler|webhook|session|middleware/i.test(name) ? 1 : 2 };
   return null;
@@ -54,6 +58,21 @@ const PYTHON_FLOW: Record<PythonFlowKind, [string, string]> = {
   ssrf: ["外部入力から外部通信先", "通信先は許可したホストの一覧から選び、内部アドレスへの接続を拒否する。"],
   deserialize: ["外部入力からデシリアライズ", "pickle等を使わずJSONなどの安全な形式で読み、yamlはSafeLoaderを使う。"],
   redirect: ["外部入力からリダイレクト先", "リダイレクト先は相対パスか許可したホストに限定する。"],
+};
+
+const APP_RISK: Record<string, string> = {
+  unauth_route: "誰でも呼べる場合、データの削除・移動や内部情報の取得に使われます。",
+  webhook_unverified: "偽の通知で、課金状態・会員資格・データが書き換えられる可能性があります。",
+  unused_auth: "守るつもりだった処理が無防備のまま公開されている可能性があります。",
+  idor: "ログインした別の利用者が、IDを変えるだけで他人のデータを読み書きできる可能性があります。",
+  signed_url_write: "閲覧だけを許した相手に、ファイルの上書きや差し替えを許してしまいます。",
+  signed_url_long: "URLが漏れた場合、権限を取り消しても長期間読み取られます。",
+  prefix_allowlist: "許可していないドメインへ利用者を誘導したり、トークンを送らせたりできる可能性があります。",
+  default_secret: "設定漏れのとき、公開されているソースの値で署名・認証を偽造できます。",
+  fail_open_secret: "設定漏れのとき、検証なしで要求を受け付けます。",
+  plain_compare: "応答時間の差から秘密値を推測される可能性があります（影響は環境次第）。",
+  cors_dev_origin: "利用者の端末で動く別のアプリやサイトから、認証付きでAPIを呼ばれる可能性があります。",
+  token_not_revoked: "ログアウトや無効化の後も、古いトークンで操作できる期間が残ります。",
 };
 
 function item(category: Result["category"], title: string, status: Result["status"], evidence: string, fix: string): Result {
@@ -141,7 +160,7 @@ function jsFlow(name: string, input: string, path: string): Result[] {
           const fromRequest = trace(expr.right, bindings);
           const asText = expr.left.name.text === "textContent";
           if (asText && !fromRequest) continue;
-          results.push({ ...item("Claude Code", "外部入力とHTML出力", fromRequest ? (asText ? "confirmed" : "action") : "unknown",
+          results.push({ ...item("Code", "外部入力とHTML出力", fromRequest ? (asText ? "confirmed" : "action") : "unknown",
             `ソースの${line(expr)}行目。 ${asText ? "要求データをテキストとして書き込む経路です。" :
               fromRequest ? "要求データからHTML書き込みへの直接経路を確認しました。" : "HTML書き込みの入力元を確定できません。"}`,
             "文字列はテキストとして描画し、HTMLが必要な場合はサニタイザーを通す。"), location: { path, line: line(expr) } });
@@ -272,7 +291,7 @@ function deploymentChecks(name: string, body: string, input: unknown, path: stri
     const marker = body.split(/\r?\n/).findIndex((line) =>
       /-----BEGIN (?:OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----/.test(line));
     if (marker >= 0) {
-      results.push({ ...item("Claude Code", "ソース内の秘密鍵形式", "unknown",
+      results.push({ ...item("Code", "ソース内の秘密鍵形式", "unknown",
         "秘密鍵形式の開始マーカーがあります。テスト用・文書用の例か、実用の鍵かを確認してください。",
         "実用の鍵ならリポジトリから除き、失効・再発行して秘密管理サービスで保管する。"),
         location: { path, line: marker + 1 } });
@@ -479,7 +498,7 @@ function redactedGitleaks(input: unknown, paths: Set<string>): Result[] {
       typeof entry.RuleID !== "string" || !/^[a-z0-9-]{1,80}$/.test(entry.RuleID)) return [];
     const path = entry.File.replace(/^\.\//, "");
     if (!paths.has(path)) return [];
-    return [{ ...item("Claude Code", "Gitleaksの資格情報候補", "unknown",
+    return [{ ...item("Code", "Gitleaksの資格情報候補", "unknown",
       "利用者が用意したローカルツールの報告です。値を表示せず、テスト用と実用の資格情報を区別してください。",
       "実用の資格情報なら値を共有せず失効し、秘密管理サービスに移す。"),
       location: { path, line: Number(line) } }];
@@ -537,8 +556,11 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   let packageCount = 0;
   let unsupported = 0;
   const coverage = { source: 0, noSourceRules: 0, parseFailed: 0, packageFiles: 0,
-    unresolvedDependencies: 0, sbomWithoutPackages: 0, osvAdvisories: 0, nvdAdvisories: 0, pythonFlow: 0 };
+    unresolvedDependencies: 0, sbomWithoutPackages: 0, osvAdvisories: 0, nvdAdvisories: 0, pythonFlow: 0,
+    pythonRoutes: 0, pythonUnauthenticated: 0 };
   let skippedRules = 0;
+  // every Python source, for the checks that need the whole project (routes, auth, ownership)
+  const pythonSources: { path: string; text: string }[] = [];
   let unreadable = 0;
   let read = 0;
   let batchBytes = 0;
@@ -655,6 +677,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
         imported.PyPI.add((m[1] ?? m[2]).toLowerCase());
       coverage.source++;
       coverage.pythonFlow++;
+      pythonSources.push({ path, text: content });
       const flows = pythonFlow(content);
       if (flows.length === 20) skippedRules++;
       // minimal fix candidates (a diff to review; the project itself is never written)
@@ -668,7 +691,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
             diff: fix.diff, patched: fix.patched, changedLines: fix.changedLines,
             sampleVerified: SAMPLE_VERIFIED.has(flow.kind), projectRecheck: (again ? "still_found" : "cleared") as "still_found" | "cleared" } };
         })(),
-        ...item("Claude Code", PYTHON_FLOW[flow.kind][0], flow.via ? "unknown" : "action",
+        ...item("Code", PYTHON_FLOW[flow.kind][0], flow.via ? "unknown" : "action",
           flow.via
             ? `ソースの${flow.line}行目。関数 ${flow.func} の中で、要求データがプロジェクト内の関数 ${flow.via}() を経由して ${flow.sink} に渡ります。${flow.via}() の中での検証（許可リスト・パスの確認など）は追っていないため、判定は未確認です。`
             : `ソースの${flow.line}行目。関数 ${flow.func} の中で、要求データが ${flow.sink} に渡る経路を静的に確認しました（同じ関数内の追跡。実行時の到達性・入力検証は未確認）。`,
@@ -787,6 +810,21 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   onProgress?.(scanProgress);
   for (const { path } of candidates.slice(processed, processed + 100 - incomplete.length)) {
     incomplete.push({ path, reason: "時間上限で未処理" });
+  }
+  if (pythonSources.length) {
+    const app = analyzePythonApp(pythonSources);
+    coverage.pythonRoutes = app.routes;
+    coverage.pythonUnauthenticated = app.unauthenticated;
+    addRows(...app.findings.map((f) => ({
+      ...item("Code", f.title, f.status, f.evidence, f.fix),
+      ...(f.fixCode ? { fixCode: f.fixCode } : {}),
+      // only for findings that need action: an unconfirmed public route is not rated
+      ...(f.status === "action" ? { severity: RULE_SEVERITY[f.rule] } : {}),
+      risk: APP_RISK[f.rule],
+      retest: "修正したフォルダを「修正後のフォルダを選ぶ」で選び直すと、同じ規則でもう一度判定します。実際に悪用できるかは、承認を得た検証環境での確認が必要です。",
+      location: { path: f.path, line: f.line },
+      ...(isTestPath(f.path) ? { testCode: true } : {}),
+    })));
   }
   return { rows, read, omitted, unsupported, unreadable, skippedRules, skipped: excluded,
     pending: candidates.length - processed, incomplete, unretained, scanProgress, catalogIncomplete, runtimePlan: [...runtimePlan.values()],
