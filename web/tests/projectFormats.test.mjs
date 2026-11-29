@@ -297,3 +297,19 @@ test("many files the scan never reads do not stop it; too many readable ones sti
   const code = Array.from({ length: limits.entries + 1 }, (_, i) => fixture(`src/m${i}.py`, ""));
   await assert.rejects(scanProject(code, { vulnerabilities: [], osv: [] }), /entry-limit/);
 });
+
+test("Claude Code: an allow-everything rule is reported as found, its real effect as unverified", async () => {
+  const agent = async (settings) => (await scanProject([fixture(".claude/settings.json", JSON.stringify(settings, null, 2))]))
+    .rows.find((row) => row.title === "エージェントのツール権限");
+  for (const allow of [["Bash(*)"], ["Bash"], ["WebFetch(*)", "Read"]]) {
+    const row = await agent({ permissions: { allow } });
+    assert.equal(row.status, "action", allow.join());
+    assert.match(row.evidence, /設定：範囲を限定しない許可/);
+    assert.match(row.evidence, /実際の危険性：.*未確認/);
+  }
+  const withDeny = await agent({ permissions: { allow: ["Bash(*)"], deny: ["Bash(rm:*)"] } });
+  assert.equal(withDeny.status, "action");
+  assert.match(withDeny.evidence, /拒否・確認のルールもありますが/);
+  assert.equal((await agent({ permissions: { defaultMode: "bypassPermissions" } })).status, "action");
+  assert.equal((await agent({ permissions: { allow: ["Bash(npm run test:*)"] } })).status, "unknown");
+});

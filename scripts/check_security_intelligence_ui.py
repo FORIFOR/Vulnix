@@ -134,7 +134,7 @@ def main():
         page.go_back()
         expect(page.get_by_role("heading", name="Security Intelligence")).to_be_visible()
         service._upsert_finding({**finding, "id": "f_intelligence_second", "title": "合成データ — 追加候補"})
-        expect(page.get_by_role("link", name="CRITICAL 2", exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="影響 特大 2", exact=True)).to_be_visible()
         tree = page.get_by_role("img", name="カテゴリ別ツリーマップ")
         tree.scroll_into_view_if_needed()
         tree.click(position={"x": tree.bounding_box()["width"] / 2, "y": 110})

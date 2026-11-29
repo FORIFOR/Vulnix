@@ -217,8 +217,12 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
         </label>)}
       </fieldset>
       <section className="space-y-3 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800">
-        <label className="block text-sm font-semibold">プロジェクトフォルダを選択
-          <input ref={folderInput} type="file" {...{ webkitdirectory: "" }} multiple disabled={busy} className="mt-2 block w-full text-sm" onChange={(event) => {
+        {/* the native control is hidden: it is emptied after each pick (so the same folder can be
+            picked again) and would then read "not selected"; the status line says what is chosen */}
+        <p className="text-sm font-semibold">プロジェクトフォルダを選択</p>
+        <label className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
+          {files.length ? "別のフォルダを選ぶ" : "フォルダを選ぶ"}
+          <input ref={folderInput} type="file" aria-label="プロジェクトフォルダを選択" {...{ webkitdirectory: "" }} multiple disabled={busy} className="sr-only" onChange={(event) => {
             const list = event.target.files;
             // files the scan never reads (images, generated reports) only have their names checked
             const tooMany = (list?.length ?? 0) > 200000;
@@ -231,10 +235,14 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             event.target.value = "";
           }} />
         </label>
-        {files.length > 0 && <p className="text-sm">フォルダ内のファイルを {files.length} 件選択済み</p>}
-        <label id="sbom-input" className="block text-sm font-semibold">SBOM を選択（任意）
-          <input ref={sbomInput} type="file" accept=".json,application/json" disabled={busy}
-            className="mt-2 block w-full text-sm" onChange={(event) => {
+        <p className="text-sm" role="status">{files.length > 0
+          ? <>選択中：<span className="font-semibold">{files[0].webkitRelativePath.split("/")[0] || "フォルダ"}</span>（ファイル {files.length} 件）</>
+          : <span className="text-zinc-500">まだフォルダを選んでいません</span>}</p>
+        <p id="sbom-input" className="text-sm font-semibold">SBOM を選択（任意）</p>
+        <label className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
+          {sbom ? "別のSBOMを選ぶ" : "SBOMファイルを選ぶ"}
+          <input ref={sbomInput} type="file" aria-label="SBOM を選択（任意）" accept=".json,application/json" disabled={busy}
+            className="sr-only" onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = "";
               setReport(null);
@@ -245,7 +253,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             }} />
         </label>
         <p className="text-xs">CycloneDX／SPDX 2.3 JSONをブラウザ内で照合します。対応する識別子のない依存関係、SBOMと実配備の一致、実行時の防御は未確認です。</p>
-        {sbom && <p className="text-sm">SBOM を選択済み <button type="button" disabled={busy} className="ml-2 underline"
+        {sbom && <p className="text-sm">選択中：<span className="font-semibold">{sbom.name}</span> <button type="button" disabled={busy} className="ml-2 underline"
           onClick={() => { setSbom(null); setReport(null); setResults(null); }}>選択を解除</button></p>}
 
         <div className="flex flex-wrap gap-2">

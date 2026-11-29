@@ -23,6 +23,7 @@ import { ReasoningTrace } from "./ReasoningTrace";
 import { EvidenceOverview, EVIDENCE_STATES } from "./EvidenceOverview";
 import { SecurityIntelligence } from "./SecurityIntelligence";
 import { ResultFlow } from "./ResultFlow";
+import { RecheckDiffCard } from "./RecheckDiffCard";
 import { RunProgress } from "./RunProgress";
 import { aggregate, filterFindings } from "@/lib/securityIntelligence";
 import { ACTIONS, findingAction } from "@/lib/resultFlow";
@@ -189,6 +190,8 @@ export function AssessmentTabs({ id }: { id: string }) {
         )}
 
         <RunProgress snap={snap} />
+        {tab === "findings" && snap.state === "completed" && snap.run_history && snap.run_history.length > 1 &&
+          <RecheckDiffCard runs={snap.run_history} findings={snap.findings} assessmentId={snap.id} />}
         {tab === "findings" && <div className="mb-4"><ResultFlow rows={intelligence.rows} assessmentId={snap.id} state={snap.state}
           target={snap.target_url ?? snap.asset.name} external={Boolean(snap.is_external_service)} /></div>}
         {snap.is_external_service && <RealServicePanel snap={snap} onUpdate={setSnap} />}
@@ -339,9 +342,9 @@ export function AssessmentTabs({ id }: { id: string }) {
               compact
             />
             {hasFilter && (
-              <div role="status" className="flex items-center justify-between text-sm">
+              <div id="filtered-findings" role="status" className="vx-rise flex scroll-mt-24 items-center justify-between rounded-xl bg-zinc-900 px-4 py-2.5 text-sm font-semibold text-white dark:bg-white dark:text-zinc-900">
                 <span>{EVIDENCE_STATES.find((s) => s.key === evidenceFilter)?.label ?? "絞り込み結果"}：{findings.length} 件</span>
-                <Link href="?tab=findings" scroll={false} className="text-xs font-semibold underline">絞り込みを解除</Link>
+                <Link href="?tab=findings" scroll={false} className="text-xs font-semibold underline underline-offset-2">絞り込みを解除</Link>
               </div>
             )}
             {hasFilter && findings.length === 0 && <p className="text-sm text-zinc-500">この状態の問題はありません。別の状態を選ぶか、絞り込みを解除してください。</p>}

@@ -31,11 +31,11 @@ function UnstoppedWorkersAlert() {
 }
 
 const NAV = [
-  { href: "/dashboard", label: "ホーム", icon: "⌂" },
-  { href: "/assets", label: "サイト", icon: "▤" },
-  { href: "/api-check", label: "API診断", icon: "⇄" },
-  { href: "/assessments/scan_001", label: "診断ワークスペース", icon: "◎" },
-  { href: "/settings", label: "設定", icon: "⚙" },
+  { href: "/dashboard", label: "ホーム", short: "ホーム", icon: "⌂" },
+  { href: "/assets", label: "サイト", short: "サイト", icon: "▤" },
+  { href: "/api-check", label: "API診断", short: "API診断", icon: "⇄" },
+  { href: "/assessments/scan_001", label: "診断ワークスペース", short: "診断結果", icon: "◎" },
+  { href: "/settings", label: "設定", short: "設定", icon: "⚙" },
 ];
 
 export function AppSidebar() {
@@ -66,13 +66,14 @@ export function AppSidebar() {
             key={n.href}
             href={n.href}
             aria-current={active ? "page" : undefined}
-            className={`flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm ${
+            className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] sm:flex-none sm:flex-row sm:gap-2 sm:px-2.5 sm:py-2 sm:text-sm ${
               active ? "bg-zinc-200 font-semibold dark:bg-zinc-800" : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
             }`}
           >
-            <span aria-hidden className="w-4 text-center">{n.icon}</span>
-            {/* the words stay readable by a screen reader when only the icon is shown */}
-            <span className="sr-only sm:not-sr-only">{n.label}</span>
+            <span aria-hidden className="w-4 text-center text-base leading-none sm:text-sm">{n.icon}</span>
+            {/* a phone shows a short word under each icon; wider screens show the full name */}
+            <span className="whitespace-nowrap sm:hidden">{n.short}</span>
+            <span className="hidden sm:inline">{n.label}</span>
           </Link>
         );
       })}

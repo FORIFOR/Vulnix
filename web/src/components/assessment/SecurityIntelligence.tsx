@@ -10,6 +10,7 @@ import type { Conn } from "@/lib/useAssessment";
 import { IntelligenceRelationships } from "./IntelligenceRelationships";
 import { useIntelligenceArchive } from "@/lib/useIntelligenceArchive";
 import { EVIDENCE, EVIDENCE_LABEL, SEVERITIES, comparableRuns, findingQuery, type FindingFilters, type aggregate } from "@/lib/securityIntelligence";
+import { SEVERITY_LABEL } from "@/lib/resultFlow";
 
 import { Chart, Empty, IntelligencePanel } from "./IntelligencePanel";
 const severityColors = ["#ad2435", "#6d727d", "#959aa4", "#b8bdc5", "#d8dbe0"];
@@ -43,11 +44,11 @@ export function SecurityIntelligence({ snap, data, conn, chainValid, audit }: {
 }) {
   const router = useRouter();
   const select = (filter: FindingFilters | undefined) => { if (filter) router.push(findingQuery(filter), { scroll: false }); };
-  const severity = SEVERITIES.map((key) => ({ text: key.toUpperCase(), value: data.severity[key], filter: { severity: key } }));
+  const severity = SEVERITIES.map((key) => ({ text: SEVERITY_LABEL[key], value: data.severity[key], filter: { severity: key } }));
   const evidence = EVIDENCE.map((key) => ({ text: EVIDENCE_LABEL[key], value: data.evidence[key], filter: { evidence: key } }));
   const categories = Object.entries(data.categories).sort((a, b) => b[1] - a[1]).map(([text, value]) => ({ text, value, filter: { category: text } }));
   const cells = SEVERITIES.flatMap((s, y) => EVIDENCE.map((e, x) => ({
-    name: `${s.toUpperCase()}・${EVIDENCE_LABEL[e]}`, value: [x, y, data.matrix[s][e]],
+    name: `${SEVERITY_LABEL[s]}・${EVIDENCE_LABEL[e]}`, value: [x, y, data.matrix[s][e]],
     filter: { severity: s, evidence: e }, itemStyle: { color: data.matrix[s][e] ? severityColors[y] : "#e4e4e7" },
     label: { color: data.matrix[s][e] && y < 2 ? "#fff" : "#18181b" },
   })));
@@ -92,7 +93,7 @@ export function SecurityIntelligence({ snap, data, conn, chainValid, audit }: {
         {data.rows.length ? <><Chart label="重大度と証拠状態のマトリクス" onSelect={(i) => { if (cells[i]?.value[2]) select(cells[i].filter); }} option={{
           grid: { left: 59, right: 10, top: 10, bottom: 46 },
           xAxis: { ...axis, type: "category", data: ["未計測", "検出", "実証", "再現なし", "要確認", "デモ"], axisLabel: { interval: 0, fontSize: 9 }},
-          yAxis: { ...axis, type: "category", inverse: true, data: SEVERITIES.map((s) => s.toUpperCase()) },
+          yAxis: { ...axis, type: "category", inverse: true, data: SEVERITIES.map((s) => SEVERITY_LABEL[s]) },
           tooltip: { formatter: "{b}" },
           visualMap: { show: false, dimension: 2, min: 0, max: Math.max(1, ...cells.map((c) => c.value[2])) },
           series: [{ type: "heatmap", data: cells, itemStyle: { borderWidth: 1, borderColor: "#a1a1aa" },
@@ -129,7 +130,10 @@ export function SecurityIntelligence({ snap, data, conn, chainValid, audit }: {
       <IntelligencePanel title="診断履歴・リスク">
         {archiveMessage && <p role="status" className="text-xs text-zinc-500">{archiveMessage}</p>}
         {points.length ? <><Chart label="この資産の過去のリスクスコア" option={{
-          grid: { left: 40, right: 18, top: 12, bottom: 35 }, xAxis: { ...axis, type: "time" },
+          grid: { left: 40, right: 18, top: 12, bottom: 35 }, xAxis: { ...axis, type: "time", splitNumber: 3,
+            // several runs a few seconds apart must not print their times on top of each other
+            axisLabel: { hideOverlap: true, fontSize: 10, formatter: (value: number) => new Date(value).toLocaleString("ja-JP",
+              { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) } },
           yAxis: { ...axis, type: "value", min: 0, max: 100, splitLine: { lineStyle: { color: "#a1a1aa", opacity: 0.25 } } },
           tooltip: { show: false },
           series: [{ type: "scatter", data: points, symbolSize: 10, itemStyle: { color: "#71717a" } },

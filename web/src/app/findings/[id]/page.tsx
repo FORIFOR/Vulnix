@@ -8,6 +8,7 @@ import { FindingLearningCard } from "@/components/findings/FindingLearningCard";
 import { CookieCheckList } from "@/components/findings/CookieCheckList";
 import { EvidencePanel } from "@/components/findings/EvidencePanel";
 import { RemediationPanel } from "@/components/findings/RemediationPanel";
+import { FixGuidePanel } from "@/components/findings/FixGuidePanel";
 import { HelpPopover } from "@/components/learning/HelpPopover";
 import { Card, FixtureBadge, Pill, SeverityBadge, VerdictBadge } from "@/components/ui";
 import { postJSON } from "@/lib/api";
@@ -74,6 +75,8 @@ function Detail() {
         <h2 className="mb-2 text-sm font-semibold">どう直すか</h2>
         <RemediationPanel r={f.remediation} />
       </Card>
+
+      {f.evidence_status !== "candidate" && <FixGuidePanel finding={f} host={snap.asset.name} />}
 
       <Card>
         <h2 className="mb-1 text-sm font-semibold">確認できたこと</h2>

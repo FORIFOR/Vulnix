@@ -70,9 +70,18 @@ export default function ApiCheck() {
     <main className="mx-auto max-w-4xl space-y-6 px-4 py-8">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">APIの安全性を確認</h1>
-        <p className="text-sm text-zinc-600 dark:text-zinc-400">アプリが呼ぶバックエンドAPI（A2B）の認証・認可・組織分離を確認します。
-          定義の読み取りはこのブラウザの中だけで行い、どこにも送信しません。</p>
+        <p className="text-sm text-zinc-700 dark:text-zinc-300">アプリの裏側で動くAPIで、ログインしていない人や別の利用者が、見てはいけないデータを読んだり変えたりできないかを確認します。</p>
+        <p className="text-xs text-zinc-500">ファイルの読み取りはこのブラウザの中だけで行い、どこにも送信しません（認証・認可・組織分離の静的な確認）。</p>
       </header>
+      <ol aria-label="使い方" className="grid gap-2 text-sm sm:grid-cols-3">
+        {[["ファイルを選ぶ", "APIの仕様ファイル（開発者が持っています）か、アプリのフォルダを下で選びます。"],
+          ["確認が必要な場所を見る", "種類ごとの件数を押すと、どのAPIを確かめるべきかが分かります。"],
+          ["開発者・管理者に確認を依頼", "実際に試して確かめるのは、開発者・管理者向けの「高度な検証設定」で行います。"]].map(([title, text], i) => (
+          <li key={title} className="rounded-xl bg-zinc-50 p-3 dark:bg-zinc-900">
+            <p className="font-semibold"><span className="mr-1.5 inline-flex size-5 items-center justify-center rounded-full bg-zinc-900 text-[11px] text-white dark:bg-white dark:text-zinc-900">{i + 1}</span>{title}</p>
+            <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400">{text}</p>
+          </li>))}
+      </ol>
 
       <section aria-label="診断対象のAPI情報" className="grid gap-3 sm:grid-cols-2">
         <label className="group cursor-pointer rounded-2xl border border-zinc-200 bg-white p-4 transition-all hover:-translate-y-0.5 hover:shadow-md dark:border-zinc-800 dark:bg-zinc-900">
@@ -110,7 +119,13 @@ export default function ApiCheck() {
           {open && <CandidateList items={analysis.candidates.filter((c) => c.kind === open)} />}
         </section>
 
-        <RuntimeSetup analysis={analysis} signedIn={!!session} busy={busy} setBusy={setBusy} />
+        <p className="text-xs text-zinc-600 dark:text-zinc-400">件数は「確かめる必要がある場所」の数です。問題があるという判定ではありません。</p>
+        {/* the runtime set-up needs test accounts, test data and an approver: for developers and admins */}
+        <details className="rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <summary className="cursor-pointer font-semibold">高度な検証設定（開発者・管理者向け）</summary>
+          <p className="mt-1 text-xs text-zinc-500">試験用アカウントと試験データを使い、実際にAPIへアクセスして確かめる準備です。管理者の承認（依頼者とは別の人）が必要です。</p>
+          <div className="mt-3"><RuntimeSetup analysis={analysis} signedIn={!!session} busy={busy} setBusy={setBusy} /></div>
+        </details>
       </>}
       {session && <SavedDrafts />}
       {session && <AdminReview />}

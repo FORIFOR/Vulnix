@@ -16,7 +16,7 @@ export function SiteCheckHero({ onCheck, initialUrl = "", quickDefenseHref = "/q
   const [url, setUrl] = useState(initialUrl);
   return (
     <section className="vx-rise relative overflow-hidden rounded-3xl border border-zinc-200 bg-white px-5 py-10 text-center shadow-[0_24px_60px_-32px_rgba(24,24,27,0.35)] sm:px-10 sm:py-14 dark:border-zinc-800 dark:bg-zinc-900">
-      <p className="relative text-xs font-semibold uppercase tracking-[0.18em] text-zinc-500">Vulnix</p>
+      <p className="relative text-xs font-semibold uppercase tracking-[0.18em] text-zinc-600 dark:text-zinc-400">Vulnix</p>
       <h1 className="relative mt-2 text-3xl font-bold tracking-tight sm:text-4xl">あなたのサイトは安全ですか？</h1>
       <p className="relative mx-auto mt-3 max-w-xl text-sm leading-relaxed text-zinc-600 sm:text-base dark:text-zinc-300">
         セキュリティの専門知識は必要ありません。URLを入れるだけで、公開ページの設定を読み取りだけで確認し、直し方まで案内します。
@@ -33,12 +33,12 @@ export function SiteCheckHero({ onCheck, initialUrl = "", quickDefenseHref = "/q
         </button>
       </form>
       {error && <p role="alert" className="relative mx-auto mt-3 max-w-2xl rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800 dark:bg-red-950/40 dark:text-red-200">{error}</p>}
-      <p className="relative mt-3 text-xs text-zinc-500">初回だけ、サイトの持ち主であることの確認と、診断内容への同意が必要です。</p>
+      <p className="relative mt-3 text-xs text-zinc-600 dark:text-zinc-400">初回だけ、サイトの持ち主であることの確認と、診断内容への同意が必要です。</p>
       <Link href={quickDefenseHref}
         className="relative mx-auto mt-8 flex max-w-md items-center justify-between gap-3 rounded-2xl border border-zinc-200 px-4 py-3 text-left transition hover:-translate-y-0.5 hover:border-zinc-300 hover:shadow-sm dark:border-zinc-700">
         <span>
           <span className="block text-sm font-semibold">ソースコードを診断する</span>
-          <span className="block text-xs text-zinc-500">登録不要・ファイルは端末内で解析します</span>
+          <span className="block text-xs text-zinc-600 dark:text-zinc-400">登録不要・ファイルは端末内で解析します</span>
         </span>
         <span aria-hidden className="text-zinc-400">→</span>
       </Link>

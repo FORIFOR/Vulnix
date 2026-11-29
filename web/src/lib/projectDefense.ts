@@ -181,14 +181,23 @@ function deploymentChecks(name: string, body: string, input: unknown, path: stri
     results.push({ ...item("ARTEX", title, status, evidence, fix), location: { path, line } });
   if (path === ".claude/settings.json") {
     const permissions = record(spec.permissions);
-    const broad = Array.isArray(permissions.allow) && permissions.allow.includes("Bash");
+    const allow = Array.isArray(permissions.allow) ? permissions.allow.filter((rule): rule is string => typeof rule === "string") : [];
+    // rules that do not narrow what may run or be fetched: any command, any URL, or no prompts at all
+    const broadRules = [
+      ...allow.filter((rule) => /^(Bash|Bash\(\*\)|Bash\(\*:\*\)|WebFetch|WebFetch\(\*\))$/.test(rule.trim())),
+      ...(permissions.defaultMode === "bypassPermissions" ? ["defaultMode: bypassPermissions"] : []),
+    ];
     const otherRules = [permissions.ask, permissions.deny].some((rule) =>
       rule !== undefined && (!Array.isArray(rule) || rule.length > 0));
-    results.push({ ...item("Claude Code", "エージェントのツール権限", broad && !otherRules ? "action" : "unknown",
-      broad && !otherRules ? "共有プロジェクト設定に、コマンドを限定しないシェル許可が記述されています。実際の許可は信頼状態と上位設定にも依存します。" :
+    // the setting itself is reported as found; whether a dangerous action really runs is
+    // a separate, unverified question (user/managed settings and the runtime check decide it)
+    results.push({ ...item("Claude Code", "エージェントのツール権限", broadRules.length ? "action" : "unknown",
+      broadRules.length ? `設定：範囲を限定しない許可（${broadRules.join("、")}）を共有プロジェクト設定で検出しました。` +
+        (otherRules ? "拒否・確認のルールもありますが、" : "") +
+        "実際の危険性：危険な操作が本当に実行できるかは未確認です。利用者・管理者側の設定と、Claude Code の実行時確認で確かめてください。" :
         "共有プロジェクト設定だけではツールの実効権限を確定できません。",
-      "共有設定の許可を必要な操作だけに限定し、利用者・管理設定と拒否ルールを合わせて確認する。"),
-      location: { path, line: propertyLine(body, "allow") } });
+      "許可を必要なコマンドや宛先だけに限定し（例：Bash(npm run test:*)）、利用者・管理設定と拒否ルールを合わせて確認する。"),
+      location: { path, line: propertyLine(body, broadRules[0]?.startsWith("defaultMode") ? "defaultMode" : "allow") } });
   }
   if (spec.apiVersion === "networking.k8s.io/v1" && spec.kind === "NetworkPolicy" &&
       Array.isArray(settings.policyTypes) && settings.policyTypes.includes("Egress")) {

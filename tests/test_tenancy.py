@@ -2730,6 +2730,37 @@ class TestRunHistory(unittest.TestCase):
         self.addCleanup(again.close)
         self.assertEqual(len(again.snapshot()["run_history"]), 2)
 
+    def run_with(self, statuses):
+        from aegis import assessment as amod
+        with self.svc._lock:
+            self.svc.a.findings = {k: {"id": k, "demo_fixture": False, "_es": v, "severity": "low", "verdict": "detected", "evidence": [], "risk_level": "low", "category": "test", "title": k} for k, v in statuses.items()}
+            self.svc._set_state("running")
+        with patch.object(amod, "evidence_status", lambda f: f.get("_es", "candidate")):
+            with self.svc._lock:
+                self.svc._set_state("completed")
+        return self.svc.snapshot()["run_history"][0]
+
+    def test_a_run_records_which_checks_found_something_but_no_text(self):
+        h = self.run_with({"f_l1_cors": "detected", "f_headers": "proven", "f_maybe": "candidate",
+                           "f_gone": "not_reproduced", "bad id with spaces": "detected"})
+        self.assertEqual(h["detected_keys"], ["f_headers", "f_l1_cors"])
+
+    def test_two_runs_under_the_same_conditions_share_a_condition(self):
+        first = self.run_with({"f_l1_cors": "detected"})
+        second = self.run_with({})
+        self.assertIsNotNone(first["condition_id"])
+        self.assertEqual(first["condition_id"], second["condition_id"])
+
+    def test_a_run_whose_conditions_changed_midway_is_not_comparable(self):
+        from aegis import assessment as amod
+        with self.svc._lock:
+            self.svc._set_state("running")
+            self.svc.a.target_url = "http://changed.lab.test/"
+        with patch.object(amod, "evidence_status", lambda f: "candidate"):
+            with self.svc._lock:
+                self.svc._set_state("completed")
+        self.assertIsNone(self.svc.snapshot()["run_history"][0]["condition_id"])
+
     def test_history_is_bounded(self):
         from aegis.assessment import MAX_RUN_HISTORY
         for _ in range(MAX_RUN_HISTORY + 5):

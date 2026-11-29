@@ -6493,7 +6493,7 @@ class AssessmentService:
                 self._intelligence_start_condition = None
             self._intelligence_started_id = secrets.token_hex(16)
         if completed_now:
-            # a real history entry per completed run (counts only; no finding text)
+            # a real history entry per completed run (counts and rule ids only; no finding text)
             risk = self._risk()
             summary = evidence_summary(list(self.a.findings.values()))
             self.a.run_history.insert(0, {
@@ -6501,7 +6501,11 @@ class AssessmentService:
                 "asset": str(self.a.asset.get("name", ""))[:253],
                 "score": risk.get("score"), "label": risk.get("label"),
                 "counts": {k: summary.get(k, 0) for k in ("detected", "proven", "not_reproduced", "incomplete")},
-                "findings": len(self._real_findings())})
+                "findings": len(self._real_findings()),
+                # which checks found something, and under which conditions: a later run is
+                # compared item by item only when both ran under the same conditions
+                "detected_keys": self._detected_keys(),
+                "condition_id": self._run_condition_id()})
             del self.a.run_history[MAX_RUN_HISTORY:]
         self.a.state = state
         self._save_state_locked()
@@ -6616,6 +6620,22 @@ class AssessmentService:
 
     def _real_findings(self):
         return [f for f in self.a.findings.values() if not f["demo_fixture"]]
+
+    def _detected_keys(self) -> list[str]:
+        """Rule ids of the findings this run detected or proved (never a candidate)."""
+        keys = {str(f.get("id", "")) for f in self._real_findings()
+                if evidence_status(f) in ("detected", "proven")}
+        return sorted(k for k in keys if re.fullmatch(r"[A-Za-z0-9_.:@-]{1,80}", k))[:100]
+
+    def _run_condition_id(self) -> str | None:
+        """The conditions this run started under, or None when they changed during the run
+        (or cannot be read): such a run is not compared item by item with another."""
+        start = getattr(self, "_intelligence_start_condition", None)
+        try:
+            now = self._intelligence_condition_locked()
+        except Exception:
+            return None
+        return now if start is not None and start == now and isinstance(now, str) else None
 
     def _risk(self) -> dict:
         # Unmeasured candidates (no recorded evidence) are not counted either way:

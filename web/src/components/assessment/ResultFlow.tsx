@@ -57,7 +57,17 @@ export function ResultFlow({ rows, assessmentId, state, target, external }: {
   const onItem = useCallback((item: { dataType?: string; dataIndex?: number }) => {
     if (typeof item.dataIndex !== "number") return;
     const filter = item.dataType === "edge" ? flow.links[item.dataIndex]?.filter : flow.nodes[item.dataIndex]?.filter;
-    if (filter) router.push(findingQuery(filter), { scroll: false });
+    if (!filter) return;
+    router.push(findingQuery(filter), { scroll: false });
+    // the filtered list is below the chart: bring it into view so the click visibly did something
+    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let tries = 0;
+    const reveal = () => {
+      const target = document.getElementById("filtered-findings");
+      if (target) target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+      else if (++tries < 15) window.setTimeout(reveal, 100);
+    };
+    window.setTimeout(reveal, 80);
   }, [flow, router]);
 
   if (!flow.total) return null;
@@ -107,7 +117,7 @@ export function ResultFlow({ rows, assessmentId, state, target, external }: {
         <div className="min-w-0 px-2 pt-3 sm:px-4">
           <IntelligenceChart option={option} onItem={onItem} className="h-52 sm:h-60"
             label={`問題${flow.total}件を、影響の大きさ${narrow ? "" : "、確認の状況"}、対応の目安に分けた図`} />
-          <p className="px-2 pb-3 text-[11px] text-zinc-500">帯や項目を押すと、該当する問題だけを下に表示します。</p>
+          <p className="px-2 pb-3 text-[11px] text-zinc-500">帯や項目を押すと、該当する問題だけの一覧へ移動します。</p>
         </div>
         {rest.length > 0 && <div className="border-t border-zinc-100 px-4 py-3 sm:px-6 lg:border-l lg:border-t-0 dark:border-zinc-800">
           <h3 className="mb-2 text-sm font-semibold">次に修正する項目</h3>

@@ -479,7 +479,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
               </div>
             )}
             {supportedCards.length > 0 && <fieldset className="space-y-2">
-              <legend className="mb-2 font-semibold">所有確認の方法を選ぶ</legend>
+              <legend className="mb-2 font-semibold">1. 所有確認の方法を選ぶ</legend>
               <div className={`grid gap-2 ${supportedCards.length === 1 ? "" : supportedCards.length === 2 ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
                 {supportedCards.map((option) => {
                   const unavailable = (preapproved && !managed && !!availableMethods && !availableMethods.includes(option.id));
@@ -496,7 +496,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
                 })}
               </div>
             </fieldset>}
-            {verifyDetail && <p role="status" className="rounded-lg bg-amber-50 p-3 dark:bg-amber-950/40">{verifyDetail}</p>}
+            {/* a permission that must be requested first comes before any set-up work */}
             {preapproved && !managed && <div role="status" className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-700">
               {permission?.stopped ? "緊急停止中です。運用担当者に確認してください。"
                 : permission?.can_verify ? "この方法で確認できます。利用者からの通信申請は不要です。"
@@ -534,16 +534,9 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
             {ownershipTrafficMode === "off" && <p role="status" className="rounded-lg bg-amber-50 p-3 dark:bg-amber-950/40">
               所有確認の通信は停止中です。<Link className="underline" href="/settings#ownership-google">設定状況を確認</Link>
             </p>}
-            {!cloudOpen && <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" disabled={busy || !proofAllowed || !canRegister || !methodSupported(method, methodEnv)}
-                onClick={method === "google_search_console" ? viaGoogle : verify}
-                className="rounded-lg bg-zinc-900 px-4 py-2 font-semibold text-white disabled:opacity-50 dark:bg-white dark:text-zinc-900">
-                {busy ? <span className="inline-flex items-center gap-2"><Spinner />確認中…</span>
-                  : method === "google_search_console" ? "Google で確認する" : "確認する"}
-              </button>
-            </div>}
             {method === "well_known" && fileAvailable && canRegister && ownershipTrafficMode !== "off" && (
               <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
+                <h3 className="font-semibold">2. 確認用ファイルをサイトに置く</h3>
                 <p>サイトに確認用のファイルを1つ置きます。</p>
                 <details><summary className="cursor-pointer font-semibold">設定の手順</summary>
                 <ol className="mt-1 list-decimal space-y-0.5 pl-5 text-zinc-600 dark:text-zinc-300">
@@ -560,6 +553,7 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
             )}
             {method === "dns_txt" && dnsTxtAvailable && canRegister && ownershipTrafficMode !== "off" && (
               <div className="space-y-2 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
+                <h3 className="font-semibold">2. ドメインの設定に確認情報を追加する</h3>
                 <p>ドメインの設定でTXTレコードを追加してください。</p>
                 <details><summary className="cursor-pointer font-semibold">設定の手順</summary>
                 <ol className="mt-1 list-decimal space-y-0.5 pl-5 text-zinc-600 dark:text-zinc-300">
@@ -585,15 +579,31 @@ export function OwnershipWizard({ open, onClose, onAssetsChanged, initialAsset, 
               <summary className="cursor-pointer text-sm">その他の確認方法</summary>
               <label className="block"><input type="radio" name="own-method" checked={method === "meta_tag"}
                 disabled={!fileAvailable} onChange={() => setMethod("meta_tag")} /> HTMLに確認タグを追加</label>
-              {method === "meta_tag" && canRegister && ownershipTrafficMode !== "off" && <dl>
-                <CopyRow label="タグ" value={challenge.meta_tag_html || `<meta name="vulnix-verify" content="${challenge.token}">`} />
-              </dl>}
+              {method === "meta_tag" && canRegister && ownershipTrafficMode !== "off" && <div className="space-y-1.5 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
+                <h3 className="font-semibold">2. トップページにタグを追加する</h3>
+                <p className="text-zinc-600 dark:text-zinc-300">トップページのHTMLの &lt;head&gt; の中に下のタグを貼り付け、公開します。HTMLを編集できない場合は、サイトの管理担当者に送ってください。</p>
+                <dl><CopyRow label="タグ" value={challenge.meta_tag_html || `<meta name="vulnix-verify" content="${challenge.token}">`} /></dl>
+              </div>}
               <label className="block"><input type="radio" name="own-method" checked={method === "verification_code"}
                 disabled={!fileAvailable} onChange={() => setMethod("verification_code")} /> 管理画面に確認コードを設定</label>
-              {method === "verification_code" && canRegister && ownershipTrafficMode !== "off" && <dl>
-                <CopyRow label="コード" value={challenge.code || challenge.token} />
-              </dl>}
+              {method === "verification_code" && canRegister && ownershipTrafficMode !== "off" && <div className="space-y-1.5 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-800">
+                <h3 className="font-semibold">2. サイトの管理画面にコードを貼る</h3>
+                <p className="text-zinc-600 dark:text-zinc-300">ホームページ作成サービスなどの管理画面にある「サイト確認」「確認コード」などの欄に下のコードを貼り、保存・公開します。コードがトップページに確認タグとして出力されると確認できます。</p>
+                <dl><CopyRow label="コード" value={challenge.code || challenge.token} /></dl>
+              </div>}
             </details>}
+            {/* in the order the user acts: choose (1), set up (2), then check (3) */}
+            {!cloudOpen && method !== "google_search_console" && supportedCards.length > 0 &&
+              <h3 className="font-semibold">3. 設定が終わったら確認する</h3>}
+            {verifyDetail && <p role="status" className="rounded-lg bg-amber-50 p-3 dark:bg-amber-950/40">{verifyDetail}</p>}
+            {!cloudOpen && <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" disabled={busy || !proofAllowed || !canRegister || !methodSupported(method, methodEnv)}
+                onClick={method === "google_search_console" ? viaGoogle : verify}
+                className="rounded-lg bg-zinc-900 px-4 py-2 font-semibold text-white disabled:opacity-50 dark:bg-white dark:text-zinc-900">
+                {busy ? <span className="inline-flex items-center gap-2"><Spinner />確認中…</span>
+                  : method === "google_search_console" ? "Google で確認する" : "確認する"}
+              </button>
+            </div>}
             {/\.run\.app$/.test(cloudHost) && <p>Cloud Runのサービスも、使える方法で所有確認できます。Cloud Runの閲覧連携では所有確認は完了しません。</p>}
             {cloudAdmin && !preapproved && ownershipTrafficMode !== "off" && fileAvailable && (
               <details onToggle={(event) => setCloudOpen(event.currentTarget.open)} className="space-y-2 rounded-xl border border-zinc-300 p-3 text-xs dark:border-zinc-700">

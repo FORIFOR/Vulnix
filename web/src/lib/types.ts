@@ -395,6 +395,8 @@ export interface RunHistoryEntry {
   label: string | null;
   counts: { detected?: number; proven?: number; not_reproduced?: number; incomplete?: number };
   findings: number;
+  /** rule ids this run detected or proved (no finding text) */
+  detected_keys?: string[];
 }
 
 // ---- diagnosis loop (GET /api/assessments/{id}/diagnosis, SSE diagnosis.updated) ----
