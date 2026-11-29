@@ -2,7 +2,7 @@ import ts from "typescript";
 import { parseAllDocuments } from "yaml";
 import { inspectRuntimeFile, type PlannedCheck } from "./runtimePlan";
 import { pythonFlow, type PythonFlowKind } from "./pythonFlow";
-import { walkExprs } from "./pyAst";
+import { dotted, walkExprs } from "./pyAst";
 import { generateFixes } from "./fixPatch";
 import { analyzePythonApp, RULE_SEVERITY } from "./pythonApp";
 import { buildGraph } from "./pyGraph";
@@ -858,7 +858,35 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
         "構文が正しいか（python -m py_compile で確認）を確かめてください。正しい構文なら Vulnix の解析の不足です。該当箇所は目視で確認してください。"),
         location: graph.unparsedAt[0] });
     }
-    const app = analyzePythonApp(pythonSources, (path, line) => byLine.get(`${path}:${line}`));
+    // signature verification in the route or in project functions it calls (3 levels); "opaque" when the
+    // request is handed to something the call graph cannot resolve
+    const VERIFY = /(?:^|\.)(?:verify\w*|\w*_verify\w*|check_signature|validate_signature|compare_digest|decode_jws\w*|jwt\.decode|decode)$/i;
+    const verifyMemo = new Map<string, "verified" | "opaque" | "none">();
+    const verifyOf = (fn: (typeof graph.fns extends Map<string, infer F> ? F : never), depth: number, seen: Set<string>): "verified" | "opaque" | "none" => {
+      const key = `${fn.id}#${depth}`;
+      const memo = verifyMemo.get(key);
+      if (memo) return memo;
+      if (seen.has(fn.id)) return "none";
+      seen.add(fn.id);
+      const result = verifyScan(fn, depth, seen);
+      verifyMemo.set(key, result);
+      return result;
+    };
+    const verifyScan = (fn: (typeof graph.fns extends Map<string, infer F> ? F : never), depth: number, seen: Set<string>): "verified" | "opaque" | "none" => {
+      let opaque = false;
+      for (const c of walkCalls(fn)) {
+        const name = dotted(c.func) ?? "";
+        if (VERIFY.test(name)) return "verified";
+        const callee = graph.resolve(fn, fn.path, c);
+        if (callee) { if (depth > 0) { const r = verifyOf(callee, depth - 1, seen); if (r === "verified") return r; if (r === "opaque") opaque = true; } }
+        else if (c.func.k === "Attr" && [...c.args, ...c.kw.map((k) => k.value)].some((a) => [...walkExprs(a)].some((x) => x.k === "Name" && fn.params.some((p) => p.name === x.id)))
+          && !/^(?:logger|logging|log|json|re|os|time|datetime|str|dict|list)\b/.test(name)) opaque = true;
+      }
+      return opaque ? "opaque" : "none";
+    };
+    const verifyByLine = new Map<string, "verified" | "opaque" | "none">();
+    for (const fn of graph.fns.values()) verifyByLine.set(`${fn.path}:${fn.def.line}`, verifyOf(fn, 3, new Set()));
+    const app = analyzePythonApp(pythonSources, (path, line) => byLine.get(`${path}:${line}`), (path, line) => verifyByLine.get(`${path}:${line}`));
     const deep = runChecks(graph, [...pythonSources, ...rulesFiles]);
     addRows(...deep.map((f) => ({
       ...item("Code", f.title, f.status, f.evidence, f.fix),

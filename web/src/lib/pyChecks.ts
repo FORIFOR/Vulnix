@@ -133,7 +133,8 @@ export function runChecks(g: Graph, files: { path: string; text: string }[]): Ch
     // write_before_check: a privileged field is written, and only later a check refuses
     const writes = calls.filter((c) => c.func.k === "Attr" && ["update", "set"].includes(c.func.attr) && c.args.some((a) => a.k === "Dict"
       && a.keys.some((k) => k?.k === "Const" && PRIVILEGED_FIELD.test(String(k.value).split(".")[0]))));
-    if (writes.length) {
+    // inside a transaction a refusal rolls the earlier write back, so the order is harmless there
+    if (writes.length && !inTransaction(fn)) {
       const first = writes[0];
       const later = stmts.find((s) => s.k === "If" && s.line > first.line && s.body.some((x) => x.k === "Raise")
         && [...walkExprs(s.test)].some((e) => e.k === "Cmp" && e.ops.some((o) => o === "!=" || o === "is not"))

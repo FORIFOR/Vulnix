@@ -237,3 +237,46 @@ def child_alerts(child_id: uuid.UUID, guardian=Depends(get_current_guardian), db
 ` }], () => true);
   assert.equal(proven.findings.filter((f) => f.rule === "idor").length, 0);
 });
+
+test("no false alarm: numeric settings named *_TOKENS, path-prefix routing, middleware auth", () => {
+  const r = run({ "app/config.py": `
+MAX_TOKENS = int(os.getenv("AI_MAX_TOKENS", "2400"))
+PRICE = float(os.getenv("PRICE_PER_1K_TOKENS_USD", "0.02"))
+SECRET = os.getenv("APP_SECRET", "change-me-please")
+`, "app/server.py": `
+app = FastAPI()
+ALLOWED = {"https://example.test"}
+
+@app.middleware("http")
+async def guard(request, call_next):
+    p = request.url.path
+    origin_url = request.headers.get("origin")
+    if p.startswith("/api/") and p != "/api/session":
+        if not auth(request): return JSONResponse({"detail": "login"}, 401)
+    return await call_next(request)
+
+@app.post("/api/campaigns/{cid}/release")
+async def release(cid: str):
+    db.delete(cid)
+
+@app.post("/admin/purge")
+async def purge():
+    db.delete_all()
+` });
+  assert.deepEqual(rules(r, "default_secret").map((f) => f.line), [4]);
+  assert.equal(rules(r, "prefix_allowlist").length, 0);
+  const unauth = rules(r, "unauth_route").filter((f) => f.status === "action").map((f) => f.line);
+  assert.ok(!unauth.includes(13), "route under the middleware-guarded prefix");
+  assert.ok(unauth.includes(17), "route outside the guarded prefix is still reported");
+});
+
+test("webhook: verification in called code is accepted; handing off to unresolved code is only 要確認", () => {
+  const hook = `
+@router.post("/webhooks/store")
+async def store_webhook(request: Request):
+    return handler.handle(signed_payload=request.body)
+`;
+  assert.equal(analyzePythonApp([{ path: "app/h.py", text: hook }], undefined, () => "verified").findings.filter((f) => f.rule === "webhook_unverified").length, 0);
+  assert.deepEqual(analyzePythonApp([{ path: "app/h.py", text: hook }], undefined, () => "opaque").findings.filter((f) => f.rule === "webhook_unverified").map((f) => f.status), ["unknown"]);
+  assert.deepEqual(analyzePythonApp([{ path: "app/h.py", text: hook }], undefined, () => "none").findings.filter((f) => f.rule === "webhook_unverified").map((f) => f.status), ["action"]);
+});

@@ -134,3 +134,31 @@ test("statements that cannot be parsed are reported by location, not silently sk
   assert.deepEqual(g.unparsedAt[0], { path: "app/x.py", line: 4 });
   assert.ok([...g.fns.keys()].some((k) => k.endsWith(":later")));   // parsing resumes after the bad line
 });
+
+test("route handlers defined inside an app factory are analyzed too", () => {
+  const g = buildGraph([{ path: "app/server.py", text: `
+def create_app():
+    app = FastAPI()
+
+    @app.get("/callback")
+    async def callback(error_description: str = ""):
+        return HTMLResponse(f"<p>{error_description}</p>")
+    return app
+` }]);
+  assert.ok(g.fns.has("app.server:create_app.callback"));
+});
+
+test("a write followed by a refusal inside a transaction is not reported (the write is rolled back)", () => {
+  const g = buildGraph([{ path: "app/routes/c.py", text: `
+@router.post("/claim")
+async def claim(body: Body, current_user=Depends(get_current_user)):
+    @firestore.transactional
+    def claim_in_transaction(tx, ref):
+        tx.update(ref, {"plan": "pro"})
+        doc = ref.get(transaction=tx).to_dict()
+        if doc["ownerUid"] != current_user.uid:
+            raise HTTPException(status_code=409)
+    claim_in_transaction(db.transaction(), db.collection("claims").document(body.id))
+` }]);
+  assert.equal(runChecks(g, []).filter((f) => f.rule === "write_before_check").length, 0);
+});

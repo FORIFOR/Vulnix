@@ -115,13 +115,17 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
     const mod = moduleName(f.path);
     modules.set(mod, { path: f.path, ast, consts });
     const list: Fn[] = [];
-    const add = (def: Extract<Stmt, { k: "Def" }>, cls: string | null) => {
-      const id = `${mod}:${cls ? cls + "." : ""}${def.name}`;
+    const add = (def: Extract<Stmt, { k: "Def" }>, cls: string | null, outer?: string) => {
+      const id = `${mod}:${outer ? outer + "." : cls ? cls + "." : ""}${def.name}`;
       const fn: Fn = { id, module: mod, path: f.path, name: def.name, cls, def, params: def.params };
       if (!fns.has(id)) { fns.set(id, fn); list.push(fn); }
     };
     for (const s of ast.body) {
-      if (s.k === "Def") add(s, null);
+      if (s.k === "Def") {
+        add(s, null);
+        // handlers registered inside an app factory: def create_app(): ... @app.get(...) def handler(...)
+        for (const inner of walkStmts(s.body, false)) if (inner.k === "Def" && inner.decorators.length) add(inner, null, s.name);
+      }
       if (s.k === "Class") for (const m of s.body) if (m.k === "Def") add(m, s.name);
     }
     byPath.set(f.path, list);

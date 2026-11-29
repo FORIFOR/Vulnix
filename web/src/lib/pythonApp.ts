@@ -147,8 +147,10 @@ const lineAt = (text: string, index: number) => text.slice(0, index).split("\n")
 /** Whether the route (or a project function it calls) proves an ownership / membership check,
  * from what the code does (pyGraph summaries). Undefined when the route is not in the graph. */
 export type OwnershipProof = (path: string, line: number) => boolean | undefined;
+/** Whether the route (or project code it calls) verifies a signature: "verified", "opaque" (hands the request to code that could not be resolved), "none". */
+export type VerifyProof = (path: string, line: number) => "verified" | "opaque" | "none" | undefined;
 
-export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { findings: AppFinding[]; routes: number; unauthenticated: number } {
+export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verifies?: VerifyProof): { findings: AppFinding[]; routes: number; unauthenticated: number } {
   const findings: AppFinding[] = [];
   const cleanedFiles = new Map(files.map((f) => [f.path, cleaned(f.text)]));
   const all = files.map((f) => cleanedFiles.get(f.path)!.join("\n"));
@@ -157,6 +159,25 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { fi
     for (const m of text.matchAll(/^([A-Z]\w*)\s*(?::\s*\w+\s*)?=\s*Annotated\s*\[[^\]]*?\b(?:Depends|Security)\s*\(\s*([\w.]+)/gm))
       if (AUTH_NAME.test(m[2]) || AUTH_NAME.test(m[1])) authAliases.add(m[1]);
   const { protectedRouters, prefixes } = includes(files, cleanedFiles);
+  // auth enforced in an HTTP middleware: if path.startswith("/api/") and not auth(...): return 401
+  const guarded: { prefix: string; except: string[] }[] = [];
+  for (const file of files) {
+    const lines = cleanedFiles.get(file.path)!;
+    lines.forEach((line, i) => {
+      if (!/@\w+\.middleware\s*\(\s*["']http["']|def\s+dispatch\s*\(\s*self\s*,\s*request/.test(line)) return;
+      const indent = (lines[i + 1] ?? "").search(/\S/);
+      const body: string[] = [];
+      for (let j = i + 1; j < lines.length; j++) { const l = lines[j]; if (l.trim() && l.search(/\S/) < indent && j > i + 1) break; body.push(l); }
+      for (const [k, l] of body.entries()) {
+        const window = body.slice(k, k + 3).join("\n");
+        if (!/startswith\s*\(/.test(l) || !/\b(?:401|403)\b|HTTP_401|HTTP_403|Unauthorized|Forbidden/.test(window)) continue;
+        if (!/\bnot\s+\w*(?:auth|token|session|verify|valid|logged|check)\w*\s*\(|\bnot\s+\w+\s*\(\s*request\s*\)/i.test(window)) continue;
+        for (const m of l.matchAll(/startswith\s*\(\s*["'](\/[^"']*)["']/g))
+          guarded.push({ prefix: m[1], except: [...l.matchAll(/!=\s*["'](\/[^"']*)["']/g)].map((x) => x[1]) });
+      }
+    });
+  }
+  const middlewareAuth = (path: string) => guarded.some((gd) => path.startsWith(gd.prefix) && !gd.except.includes(path));
 
   // auth helpers the project defines, and how often each name is used anywhere else
   const helpers: { name: string; path: string; line: number }[] = [];
@@ -197,7 +218,7 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { fi
     for (const route of routesOf(file, lines)) {
       routeCount++;
       const full = `${prefixes.get(`${mod}.${route.router}`) ?? ""}${route.route}`;
-      const authed = hasAuthDependency(route.decorator) || hasAuthDependency(route.params)
+      const authed = hasAuthDependency(route.decorator) || hasAuthDependency(route.params) || middlewareAuth(full)
         || routerAuth.get(route.router) === true || protectedRouters.has(`${mod}.${route.router}`)
         || protectedRouters.has(route.router) || AUTH_CALL.test(route.body)
         || (AUTH_RAISE.test(route.body) && /headers|authorization|cookies|query_params|Header\s*\(/i.test(route.body + route.params))
@@ -216,8 +237,9 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { fi
         // an OAuth / OIDC redirect back from the provider: the authorization code is exchanged with
         // the provider over the server's own connection, which authenticates the result
         const oauthReturn = /\bcode\b/.test(route.params) && /exchange\w*\(|token_endpoint|TOKEN_URL|oauth2?\/token|\/auth\/token|fetch_token\(|authorization_code/i.test(route.body);
-        if (isHook && route.method !== "GET" && !oauthReturn) {
-          unauthRows.push({ rule: "webhook_unverified", status: "action", ...loc,
+        const verifiedBy = verifies?.(route.path, route.line);
+        if (isHook && route.method !== "GET" && !oauthReturn && verifiedBy !== "verified") {
+          unauthRows.push({ rule: "webhook_unverified", status: verifiedBy === "opaque" ? "unknown" : "action", ...loc,
             title: "署名・送信元の検証が見つからない受信口（Webhook・コールバック）",
             evidence: `${route.method} ${full || route.route}（関数 ${route.func}）は認証の依存関係がなく、本文にも署名・共有秘密・送信元の検証が見つかりません。第三者が偽の通知を送れる可能性があります（静的解析。実証していません）。`,
             fix: "提供元の署名（HMAC・JWS・OIDC）を定数時間比較で検証し、検証に失敗したら処理せず 401 を返す。再送防止にイベントIDの重複を記録する。",
@@ -312,7 +334,9 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { fi
           fix: "有効期間を15〜60分程度にし、必要になるたびに発行し直す。", fixCode: "expiration=timedelta(minutes=15)" });
       }
       const secret = /os\.(?:environ\.get|getenv)\s*\(\s*["'](\w*(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|SIGNING_KEY)\w*)["']\s*,\s*["']([^"']{4,})["']/.exec(raw[i] ?? "");
-      if (secret) findings.push({ rule: "default_secret", status: "action", ...loc,
+      if (secret && /(?:^|_)(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|SIGNING_KEY)(?:_|$)/.test(secret[1])
+          && !/(?:^|_)(?:MAX|MIN|LIMIT|PRICE|COST|TTL|EXPIR\w*|COUNT|LENGTH|LEN|SIZE|URL|URI|HOST|PORT|PATH|FILE|DIR|NAME|HEADER|TYPE|MODE)(?:_|$)/.test(secret[1])
+          && !/^[\d.]+$/.test(secret[2])) findings.push({ rule: "default_secret", status: "action", ...loc,
         title: "秘密値の既定値がソースに固定",
         evidence: `環境変数 ${secret[1]} が未設定のとき、ソースに書かれた固定の値が使われます（値は表示しません）。本番で設定漏れがあると、誰でも同じ値で署名・認証できます（静的解析）。`,
         fix: "既定値を持たせず、未設定なら起動を止める。",
@@ -355,6 +379,7 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof): { fi
       if (/\.startswith\s*\(/.test(line)) {
         const ctx = lines.slice(Math.max(0, i - 6), i + 1).join("\n");
         if (/(?:ALLOW|allow|safe|trusted|whitelist)\w*/.test(ctx) && /(?:redirect|url|origin|return_to|next)\b/i.test(ctx)
+            && !/\.startswith\s*\(\s*\(?\s*["']\/(?!\/)/.test(line)
             && !/urlparse|urlsplit|\.netloc|\.hostname/.test(ctx))
           findings.push({ rule: "prefix_allowlist", status: "action", ...loc, title: "前方一致によるURL・オリジンの許可",
             evidence: "URL を許可リストと startswith（前方一致）で比べています。「許可したドメイン.攻撃者ドメイン」や「許可したホスト@攻撃者」のような URL も通る可能性があります（静的解析。実証していません）。",
