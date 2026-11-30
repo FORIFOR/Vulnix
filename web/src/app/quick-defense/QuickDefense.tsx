@@ -22,7 +22,7 @@ const primary = "rounded-lg bg-zinc-900 px-3 py-2 text-sm font-semibold text-whi
 function folderRole(files: File[]): string {
   const names = files.map((f) => f.webkitRelativePath || f.name);
   const front = names.some((n) => /(?:^|\/)next\.config\.[cm]?[jt]s$|\.tsx$|\.jsx$|(?:^|\/)vite\.config\./.test(n));
-  const back = names.some((n) => /\.py$/.test(n)) && names.some((n) => /(?:^|\/)(?:requirements[^/]*\.txt|pyproject\.toml|Pipfile|manage\.py)$/.test(n))
+  const back = names.some((n) => /\.py$/.test(n)) && names.some((n) => /(?:^|\/)(?:requirements[^/]*\.txt|pyproject\.toml|Pipfile|manage\.py|main\.py|app\.py|wsgi\.py|asgi\.py)$|\/(?:routes|routers|views|api)\/[^/]+\.py$/.test(n))
     || names.some((n) => /(?:^|\/)(?:server|api|backend)\/.*\.[cm]?[jt]s$/.test(n));
   return front && back ? "フロントエンド＋バックエンド（モノレポ）" : front ? "フロントエンド" : back ? "バックエンド" : "その他";
 }
@@ -250,7 +250,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
         {/* the native control is hidden: it is emptied after each pick (so the same folder can be
             picked again) and would then read "not selected"; the status line says what is chosen */}
         <p className="text-sm font-semibold">プロジェクトフォルダを選択</p>
-        <label onClick={() => { adding.current = false; }} className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
+        <label onClick={(event) => { if (event.target !== folderInput.current) adding.current = false; }} className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
           {files.length ? "別のフォルダを選ぶ" : "フォルダを選ぶ"}
           <input ref={folderInput} type="file" aria-label="プロジェクトフォルダを選択" {...{ webkitdirectory: "" }} multiple disabled={busy} className="sr-only" onChange={(event) => {
             const list = event.target.files;
