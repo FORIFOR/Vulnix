@@ -44,10 +44,11 @@ function Sankey({ results }: { results: Result[] }) {
     for (const f of flows) m.set(f[i], (m.get(f[i]) ?? 0) + 1);
     return [...m.entries()];
   });
-  const W = 640, H = Math.max(160, flows.length * 14), colX = [8, 250, 492], nodeW = 10, gap = 10;
-  const unit = (H - gap * 6) / flows.length;
+  // labels sit beside their bar on the outer columns and above it in the middle, so none of them cross
+  const W = 760, H = Math.max(180, flows.length * 16), colX = [8, 330, 600], nodeW = 10, gap = 22;
+  const unit = (H - 16 - gap * 5) / flows.length;
   const pos = cols.map((col) => {
-    let y = 0; const out = new Map<string, { y: number; h: number; off: number; offIn: number }>();
+    let y = 16; const out = new Map<string, { y: number; h: number; off: number; offIn: number }>();
     for (const [name, n] of col) { out.set(name, { y, h: n * unit, off: 0, offIn: 0 }); y += n * unit + gap; }
     return out;
   });
@@ -71,7 +72,8 @@ function Sankey({ results }: { results: Result[] }) {
         {pos.map((col, i) => [...col.entries()].map(([name, p]) => (
           <g key={`${i}-${name}`}>
             <rect x={colX[i]} y={p.y} width={nodeW} height={Math.max(2, p.h)} rx={2} fill={i === 2 ? OUTCOME_COLOR[name] : "#3f3f46"} />
-            <text x={i === 2 ? colX[i] - 6 : colX[i] + nodeW + 6} y={p.y + p.h / 2} dominantBaseline="middle" textAnchor={i === 2 ? "end" : "start"}
+            <text x={i === 1 ? colX[i] - 2 : colX[i] + nodeW + 6} y={i === 1 ? p.y - 5 : p.y + p.h / 2} dominantBaseline={i === 1 ? "auto" : "middle"}
+              textAnchor={i === 1 ? "middle" : "start"}
               className="fill-zinc-700 dark:fill-zinc-200" fontSize={11}>{name}（{cols[i].find((c) => c[0] === name)?.[1]}）</text>
           </g>)))}
       </svg>
