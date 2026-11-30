@@ -65,6 +65,46 @@ def load_environments(path: Path) -> dict[str, dict[str, dict]]:
 DOCKER_VM = re.compile(r"^docker/([a-z_][a-z0-9_-]{0,31})/(\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9][a-z0-9.-]{0,62})/(vx-[a-z0-9_-]{1,40})$")
 
 
+def _managed_hosts_file() -> str:
+    return os.path.expanduser(os.environ.get("VULNIX_MANAGED_HOSTS", "~/.vulnix/managed-hosts.json"))
+
+
+def ssh_command(user: str, host: str) -> list[str]:
+    """SSH to a machine the operator registered as managed: listed in the managed-hosts file (owner-only, 0600) with
+    its pinned host key. Key authentication only, the host key checked strictly against the pinned one (never learned
+    on first use), so code and evidence travel only, encrypted, between the operator's own registered machines."""
+    path = _managed_hosts_file()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise ValueError("no managed-hosts registry: register the machine first") from None
+    with os.fdopen(fd, encoding="utf-8") as f:
+        st = os.fstat(f.fileno())
+        if st.st_mode & 0o077 or st.st_uid != os.getuid():
+            raise ValueError("the managed-hosts registry must be the operator's own file, unreadable by others (chmod 600)")
+        try:
+            listed = json.load(f).get("hosts") or []
+        except (ValueError, AttributeError):
+            raise ValueError("the managed-hosts registry is not valid JSON") from None
+    entry = next((h for h in listed if isinstance(h, dict) and h.get("user") == user and h.get("host") == host), None)
+    key = str((entry or {}).get("host_key", ""))
+    if not entry or not re.fullmatch(r"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]{40,800}", key):
+        raise ValueError(f"{user}@{host} is not a registered managed machine with a pinned host key")
+    known = f"{path}.{re.sub(r'[^A-Za-z0-9.-]', '_', host)}.known_hosts"  # one per host: concurrent runs never race
+    line = f"{host} {key}\n"
+    try:
+        current = open(known, encoding="utf-8").read()
+    except OSError:
+        current = ""
+    if current != line:
+        fd = os.open(known, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(line)
+    return ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+            f"{user}@{host}"]
+
+
 def vm_command(vm: str, script: str) -> list[str]:
     """How a registered environment is reached: a local Lima VM by name, or a container on another machine of the
     operator's ("docker/<user>/<host>/<container>", reached over SSH with key auth; the container itself has no
@@ -73,7 +113,7 @@ def vm_command(vm: str, script: str) -> list[str]:
     if m:
         user, host, container = m.groups()
         remote = " ".join(shlex.quote(x) for x in ("docker", "exec", "-i", container, "bash", "-lc", script))
-        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"{user}@{host}", remote]
+        return [*ssh_command(user, host), remote]
     return ["limactl", "shell", vm, "--", "bash", "-lc", script]
 
 
@@ -314,14 +354,16 @@ class RuntimeValidationControl:
                 o = (r.get("roles") or {}).get(role) or {}
                 status = o.get("status") if isinstance(o.get("status"), int) else None
                 seen, changed = o.get("marker_seen") is True, o.get("state_changed") if o.get("state_changed") in (True, False) else None
-                v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed)
-                if c.get("state") and changed is None and not seen:  # the database effect was not observed
+                secret = o.get("secret_seen") is True and bool(c.get("secret")) and expect == "deny"
+                v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed, secret, c.get("exposure"), c.get("declared_auth", False))
+                if c.get("state") and changed is None and not (seen or secret):  # the database effect was not observed
                     v = assertions.BASELINE_FAILED if expect == "allow" else (assertions.INCONCLUSIVE if v == assertions.DEFENDED else v)
-                roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "state_changed": changed, "verdict": v}
+                roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed, "verdict": v}
             verdict = assertions.check_verdict({k: v["verdict"] for k, v in roles.items()})
             if verdict == assertions.CHECK_DEFENDED and not isolated:
                 verdict = assertions.CHECK_UNVERIFIED
-            results.append({"id": c["id"], "kind": c["kind"], "method": c["method"], "path": c["path"], "verdict": verdict, "roles": roles})
+            results.append({"id": c["id"], "kind": c["kind"], "method": c["method"], "path": c["path"], "verdict": verdict, "roles": roles,
+                            **({"exposure": c["exposure"], "declared_auth": c.get("declared_auth", False)} if c.get("exposure") else {})})
         # a planned check the VM did not report is unverified, never silently absent
         reported = {r["id"] for r in results}
         results += [{"id": c["id"], "kind": c["kind"], "method": c["method"], "path": c["path"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {}}

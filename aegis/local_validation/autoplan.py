@@ -107,13 +107,25 @@ ACCOUNT_PATH = re.compile(r"/(?:users?|accounts?|members?|profiles?)(?:/|$)", re
 ME_PATH = re.compile(r"/(?:users?/)?me/?$", re.I)
 IDENTITY = re.compile(r"^(?:email|e_?mail|username|user_?name|login)$", re.I)
 ACCOUNT_MARK = marker("account")
+# the subject's synthetic password: a secret no other caller may ever receive (plain text in a response is a leak)
+SECRET_MARK = marker("secret")
+SUBJECT_PASSWORD = SECRET_MARK + "-Aa1"
+ESCALATE_PASSWORD = marker("secret:esc") + "-Aa1"  # the account a privilege check signs up
+PRIVILEGE = re.compile(r"^(?:is_?)?(?:admin|administrator|superuser|staff)$|^role$", re.I)
+
+
+# optional fields worth filling: free text a person writes (the marker goes there); ids, colours, schedules and codes
+# are left to their defaults, where a made-up value would only be rejected
+CODE_LIKE = re.compile(r"(?i)(?:id|ids|colou?r|type|kind|status|state|channel|timezone|tz|rrule|cron|schedule|locale|lang|language|currency"
+                       r"|code|position|order|sort|mode|format|version|token|hash|url|uri|path|key)$")
+CONTENT = re.compile(r"(?i)^(?:title|name|description|content|text|body|notes?|comment|summary|message|memo|label|subject|caption|secret)$")
 
 
 def _text(schema: dict) -> bool:
     return schema.get("type") == "string" and "format" not in schema and "enum" not in schema
 
 
-def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", nonce: str | None = None) -> object:
+def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", nonce: str | None = None, minimal: bool = False) -> object:
     """A synthetic value for a schema. Free-text fields carry the marker. Identity fields (e-mail, user name) are made
     unique with the run's nonce; without a nonce (a plan that must stay the same between runs) they become
     'seed:<name>' references that each run fills in."""
@@ -127,7 +139,8 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", n
         out = {}
         for k, sub in props.items():
             sub_d = _deref(spec, sub)
-            if k in required or (depth == 0 and (_text(sub_d) or IDENTITY.match(k))):
+            if k in required or (depth == 0 and ((_text(sub_d) and (CONTENT.match(k) if minimal else not CODE_LIKE.search(k)))
+                                               or IDENTITY.match(k) or "password" in k.lower())):
                 out[k] = synth(spec, sub_d, mark, depth + 1, k, nonce)
         return out
     if t == "array":
@@ -155,6 +168,9 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", n
             return "http://127.0.0.1:9/" + mark  # a discard address on loopback; never fetched by the plan
         if "password" in low:
             return "Vx-" + hashlib.sha256(mark.encode()).hexdigest()[:20]
+        limit = schema.get("maxLength")
+        if isinstance(limit, int) and limit < len(mark):  # too short for the marker: a plain short value
+            return ("vx" + hashlib.sha256(mark.encode()).hexdigest())[:max(1, limit)]
         return mark
     return None
 
@@ -206,6 +222,55 @@ def _name(path: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", ".", path).strip(".") or "root"
 
 
+def _login_op(spec: dict) -> tuple[dict, str, str] | None:
+    login = next((o for o in operations(spec) if o["method"] == "POST" and LOGIN.search(o["path"]) and o["body"]), None)
+    if not login:
+        return None
+    props = (_deref(spec, login["body"]) or {}).get("properties") or {}
+    user_key = next((k for k in props if re.fullmatch(r"(?i)username|user_?name|email|login|user", k)), None)
+    pass_key = next((k for k in props if "password" in k.lower()), None)
+    return (login, user_key, pass_key) if user_key and pass_key else None
+
+
+def _signup_op(ops: list[dict]) -> dict | None:
+    # an explicit sign-up path first; a bare POST /users is often an administrator's "create user"
+    cands = [o for o in ops if o["method"] == "POST" and SIGNUP.search(o["path"]) and o["body"]]
+    return sorted(cands, key=lambda o: not re.search(r"register|sign-?up|sign_up", o["path"], re.I))[0] if cands else None
+
+
+def _privilege_field(spec: dict, schema, depth: int = 0) -> str | None:
+    schema = _deref(spec, schema)
+    for k, sub in (schema.get("properties") or {}).items():
+        if PRIVILEGE.match(k):
+            return k
+        if depth < 3:
+            got = _privilege_field(spec, sub, depth + 1)
+            if got:
+                return got
+    return None
+
+
+def _me_privilege(spec: dict) -> tuple[dict, str] | None:
+    """The 'who am I' route whose documented response shows the account's privilege (admin flag, role)."""
+    for path, item in sorted((spec.get("paths") or {}).items()):
+        get = item.get("get") if isinstance(item, dict) else None
+        if not isinstance(get, dict) or not ME_PATH.search(path) or PARAM.search(path):
+            continue
+        for code, resp in (get.get("responses") or {}).items():
+            if not str(code).startswith("2"):
+                continue
+            resp = _deref(spec, resp)
+            for media in ((resp.get("content") or {}).values() if isinstance(resp.get("content"), dict) else []):
+                field = _privilege_field(spec, (media or {}).get("schema") or {})
+                if field:
+                    return {"path": path}, field
+            if resp.get("schema"):  # Swagger 2
+                field = _privilege_field(spec, resp["schema"])
+                if field:
+                    return {"path": path}, field
+    return None
+
+
 def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = None, title: str = "") -> dict:
     hints = hints or {}
     ops = operations(spec)
@@ -216,6 +281,7 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
     role_specs["anonymous"] = None
     have_admin = "admin" in roles
     deny = {"other_org": "deny", "anonymous": "deny"}
+    login = _login_op(spec)
 
     def gap(o, reason):
         gaps.append({"method": o["method"], "path": o["path"], "reason": reason})
@@ -291,7 +357,34 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
                 gap(o, "アカウントをメールアドレスで指定：応答の印が要求由来か区別できず、公開範囲も不明")
                 continue
             add(f"account.read.{_name(o['path'])}", kind="object_ownership", method="GET", path=o["path"], params={p: ref},
-                marker=ACCOUNT_MARK, allow_proof="marker", expect={"subject": "allow", **deny})
+                marker=ACCOUNT_MARK, allow_proof="marker", expect={"subject": "allow", **deny}, exposure="identity", declared_auth=o["secured"])
+        elif o["method"] in ("PUT", "PATCH", "POST") and o["body"] is not None and login and any(
+                "password" in k.lower() for k in (_deref(spec, o["body"]).get("properties") or {})):
+            # a password change: did it take effect? Observed by logging in with the new password, never by the status
+            lop, ukey, pkey = login
+            # the subject logs in with what its sign-up had: a user name if sign-up asks for one, else the e-mail
+            su = _signup_op(ops)
+            su_props = (_deref(spec, su["body"]).get("properties") or {}) if su else {}
+            has_name = any(re.fullmatch(r"(?i)user_?name|login", k) for k in su_props)
+            ident_ref = "seed:account.subject." + ("email" if "mail" in ukey.lower() or not has_name else "username")
+            # only the password fields and what the schema requires: other fields must not change the account
+            # (a new e-mail or is_active=false would make the new password unprovable)
+            schema = _deref(spec, o["body"])
+            required = set(schema.get("required") or [])
+            new_pw = marker("secret:new" + o["path"]) + "-Aa1"  # per check: one check's change cannot mask another's
+            body = {}
+            for k, sub in (schema.get("properties") or {}).items():
+                if "password" in k.lower():
+                    body[k] = SUBJECT_PASSWORD if re.search(r"(?i)old|current", k) else new_pw
+                elif k in required:
+                    body[k] = synth(spec, sub, marker(o["path"] + "#u"), 1, k)
+            if new_pw not in body.values():
+                gap(o, "新しいパスワードの項目が特定できない")
+                continue
+            add(f"account.password.{_name(o['path'])}", kind="account_takeover", method=o["method"], path=o["path"], params={p: ref},
+                marker=None, allow_proof="status", disposable=True, body=body,
+                state={"login": lop["path"], "fields": {ukey: ident_ref, pkey: new_pw}, "form": lop["content_type"] != "application/json"},
+                expect={**deny, "subject": "allow"})
         elif o["method"] in ("PUT", "PATCH"):
             back = next((x for x in ops if x["method"] == "GET" and _account_op(x) and x["path"].count("/") <= o["path"].count("/")
                          and o["path"].startswith(x["path"].rstrip("/"))), None)
@@ -315,7 +408,7 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
         if key in covered:
             continue
         h = _hint(hints, *key)
-        if SIGNUP.search(o["path"]) or LOGIN.search(o["path"]):
+        if o["method"] == "POST" and (SIGNUP.search(o["path"]) or LOGIN.search(o["path"])):  # GET /users is a list, not a sign-up
             gap(o, "登録・ログイン：試験用アカウントの作成に使用")
             continue
         if o["params"]:
@@ -328,7 +421,8 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
         if ACCOUNT_PATH.search(o["path"]) and not ME_PATH.search(o["path"]):
             # a list of accounts: the subject's private data (its e-mail) must reach only those allowed to list
             add("account.list." + _name(o["path"]), kind="information_exposure", method="GET", path=o["path"], params={}, marker=ACCOUNT_MARK,
-                allow_proof="scope", expect={("admin" if have_admin else "subject"): "allow", **deny}, source=h.get("source"))
+                allow_proof="scope", expect={("admin" if have_admin else "subject"): "allow", **deny}, source=h.get("source"),
+                exposure="identity", declared_auth=o["secured"])
         elif ADMINISH.search(o["path"]) or h.get("admin"):
             if not have_admin:
                 gap(o, "管理機能：管理者の試験用アカウントがなく、正常動作を確認できない")
@@ -341,8 +435,34 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
         else:
             # the intended access cannot be read from the code or the API description: not called a weakness
             gap(o, "認証の宣言・検出なし：本来の公開範囲が不明（脆弱性とは判定しない）")
+    # signing up with a privilege the caller should not be able to give itself (mass assignment): the new account's
+    # privilege is read back through the application's own "who am I" route, as that account
+    signup, mep = _signup_op(ops), _me_privilege(spec)
+    if signup and login and mep and signup["content_type"] == "application/json":
+        lop, ukey, pkey = login
+        body = synth(spec, signup["body"], marker("account:escalate"))
+        sprops = _deref(spec, signup["body"]).get("properties") or {}
+        field = next((k for k in sprops if PRIVILEGE.match(k)), mep[1])
+        if isinstance(body, dict):
+            for k in list(body):
+                if "password" in k.lower():
+                    body[k] = ESCALATE_PASSWORD
+            body[field] = "admin" if field.lower() == "role" else True
+            who = body.get(ukey) or next((v for k, v in body.items() if "mail" in k.lower() or re.fullmatch(r"(?i)user_?name|login", k)), None)
+            if isinstance(who, str):
+                checks.append({"id": "account.privilege.signup", "source": None, "kind": "privilege_escalation", "method": "POST",
+                               "path": signup["path"], "params": {}, "marker": None, "allow_proof": "privilege", "disposable": True, "body": body,
+                               "state": {"login": lop["path"], "fields": {ukey: who, pkey: ESCALATE_PASSWORD}, "form": lop["content_type"] != "application/json",
+                                         "me": mep[0]["path"], "field": mep[1]},
+                               "expect": {"anonymous": "deny"}})
+                # the sign-up route is covered by this check now, not only used to make the test accounts
+                gaps[:] = [g for g in gaps if (g["method"], g["path"]) != ("POST", signup["path"])]
+    elif signup:
+        gap(signup, "登録時の権限指定：権限を読み戻せる「自分の情報」APIの定義がない" if not mep else "登録時の権限指定：ログインAPIがない")
     for c in checks:
         c.pop("scope_ref", None)
+        if c["method"] == "GET":
+            c["secret"] = SECRET_MARK
     # reads first, changes last: a change to the subject's own account must not hide what later reads look for
     checks.sort(key=lambda c: (c.get("disposable", False), c["id"].startswith("account.") and c.get("disposable", False)))
     raw = {"version": 1, "title": title or "Generated A2B plan", "target": target,
@@ -395,20 +515,27 @@ def _call(url: str, method: str = "GET", body: object = None, token: str | None 
 
 # --- test accounts ---------------------------------------------------------------------------------------------------
 
-def firebase_accounts(auth_host: str, project: str, admin_claims: dict | None) -> tuple[dict[str, str], dict[str, dict]]:
-    """Users of the Firebase Auth emulator (loopback). The emulator accepts any API key and 'Bearer owner' as admin."""
+def firebase_accounts(auth_host: str, project: str, admin_claims: dict | None, admin_uid: str | None = None) -> tuple[dict[str, str], dict[str, dict]]:
+    """Users of the Firebase Auth emulator (loopback). The emulator accepts any API key and 'Bearer owner' as admin.
+    admin_uid: the administrator the app's synthetic settings name (e.g. ADMIN_UIDS), created with that user id."""
     if not project.startswith("demo-"):
         raise ValueError("only demo-* (emulator-only) projects")
     base = f"http://{auth_host}/identitytoolkit.googleapis.com/v1"
     tokens, idents = {}, {}
-    for role in ("subject", "other_org") + (("admin",) if admin_claims else ()):
+    for role in ("subject", "other_org") + (("admin",) if admin_claims or admin_uid else ()):
         email, password = f"vulnix-{role.replace('_', '-')}@example.com", "Vx-" + hashlib.sha256(role.encode()).hexdigest()[:20]
+        if role == "subject":
+            password = SUBJECT_PASSWORD
+        if role == "admin" and admin_uid:
+            email = f"{admin_uid}@example.com"
+            _call(f"{base}/projects/{project}/accounts", "POST", {"localId": admin_uid, "email": email, "password": password},
+                  headers={"Authorization": "Bearer owner"})
         status, body, _ = _call(f"{base}/accounts:signInWithPassword?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
         if status != 200:
             status, body, _ = _call(f"{base}/accounts:signUp?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
         if status != 200 or not isinstance(body, dict):
             continue
-        if role == "admin":
+        if role == "admin" and admin_claims:
             _call(f"{base}/projects/{project}/accounts:update", "POST", {"localId": body.get("localId"), "customAttributes": json.dumps(admin_claims)},
                   headers={"Authorization": "Bearer owner"})
             status, body, _ = _call(f"{base}/accounts:signInWithPassword?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
@@ -463,9 +590,7 @@ def app_accounts(spec: dict, target: str, nonce: str, admin: dict | None = None)
     from credentials the environment builder put into the app's synthetic configuration."""
     ops = operations(spec)
     notes, tokens, idents = [], {}, {}
-    # an explicit sign-up path first; a bare POST /users is often an administrator's "create user"
-    cands = [o for o in ops if o["method"] == "POST" and SIGNUP.search(o["path"]) and o["body"]]
-    signup = sorted(cands, key=lambda o: not re.search(r"register|sign-?up|sign_up", o["path"], re.I))[0] if cands else None
+    signup = _signup_op(ops)
     if not signup:
         notes.append("no sign-up endpoint in the API description")
     for role in ("subject", "other_org") if signup else ():
@@ -474,6 +599,8 @@ def app_accounts(spec: dict, target: str, nonce: str, admin: dict | None = None)
         if not isinstance(body, dict):
             notes.append("the sign-up body could not be synthesised")
             break
+        if role == "subject":  # its password is the secret no other caller may receive
+            body = {k: (SUBJECT_PASSWORD if "password" in k.lower() else v) for k, v in body.items()}
         status, resp, _ = _call(target + signup["path"], "POST", body, form=signup["content_type"] != "application/json")
         email = next((v for k, v in body.items() if "mail" in k.lower() and isinstance(v, str)), None)
         user = next((v for k, v in body.items() if re.fullmatch(r"(?i)user_?name|login", k) and isinstance(v, str)), None)
@@ -500,6 +627,10 @@ def app_accounts(spec: dict, target: str, nonce: str, admin: dict | None = None)
 
 def _id_of(body: object, headers: dict, param: str) -> str | None:
     if isinstance(body, dict):
+        squash = lambda k: k.lower().replace("_", "").replace("-", "")
+        for k, v in body.items():  # thread_id in the path, threadId in the response
+            if squash(k) == squash(param) and isinstance(v, (str, int)) and SAFE_ID.fullmatch(str(v)):
+                return str(v)
         for k in (param, *ID_KEYS):
             v = body.get(k)
             if isinstance(v, (str, int)) and SAFE_ID.fullmatch(str(v)):
@@ -515,6 +646,32 @@ def _id_of(body: object, headers: dict, param: str) -> str | None:
         if SAFE_ID.fullmatch(last):
             return last
     return None
+
+
+def _repair(spec: dict, schema: dict, body: object, resp: object, mark: str) -> dict | None:
+    """A request body corrected from a validation error (FastAPI/pydantic style detail list): the expected literal,
+    a shorter value, a missing field, an extra field removed. None when nothing could be corrected."""
+    if not isinstance(body, dict) or not isinstance(resp, dict) or not isinstance(resp.get("detail"), list):
+        return None
+    out, changed = dict(body), False
+    props = (_deref(spec, schema).get("properties") or {})
+    for e in resp["detail"][:20]:
+        loc = e.get("loc") if isinstance(e, dict) else None
+        if not isinstance(loc, list) or len(loc) != 2 or loc[0] != "body" or not isinstance(loc[1], str):
+            continue
+        k, t, ctx = loc[1], str(e.get("type", "")), e.get("ctx") if isinstance(e.get("ctx"), dict) else {}
+        if t in ("literal_error", "enum") and isinstance(ctx.get("expected"), str):
+            m = re.search(r"'([^']{1,80})'", ctx["expected"])
+            if m:
+                out[k], changed = m.group(1), True
+        elif t == "string_too_long" and isinstance(ctx.get("max_length"), int) and isinstance(out.get(k), str):
+            out[k], changed = out[k][:ctx["max_length"]], True
+        elif t == "missing" and k in props:
+            out[k], changed = synth(spec, props[k], mark, 1, k), True
+        elif t == "extra_forbidden" and k in out:
+            out.pop(k)
+            changed = True
+    return out if changed and out != body else None
 
 
 def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict, nonce: str, idents: dict | None = None) -> dict:
@@ -549,6 +706,19 @@ def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict, nonce: str
         if natural:  # the record is addressed by a field of its own (a title, a slug): unique per run and purpose
             body[f["param"]] = f"vx{nonce}{purpose}"
         status, resp, headers = _call(target + f["create"]["path"], "POST", body, tokens["subject"], form=f["create"]["content_type"] != "application/json")
+        for _ in range(3):  # the application's own validation errors say which value it expects
+            fixed = _repair(spec, f["create"]["body"] or {}, body, resp, marker(base)) if status == 422 else None
+            if not fixed:
+                break
+            body = fixed
+            status, resp, headers = _call(target + f["create"]["path"], "POST", body, tokens["subject"], form=f["create"]["content_type"] != "application/json")
+        if not (status and 200 <= status < 300):  # a fallback: only what the schema requires and plain free text
+            lean = synth(spec, f["create"]["body"] or {}, marker(base), nonce=nonce + purpose[:1], minimal=True)
+            if isinstance(lean, dict) and lean != body:
+                if natural:
+                    lean[f["param"]] = body[f["param"]]
+                body = lean
+                status, resp, headers = _call(target + f["create"]["path"], "POST", body, tokens["subject"], form=f["create"]["content_type"] != "application/json")
         ok = bool(status and 200 <= status < 300)
         rid = (_id_of(resp, headers, f["param"]) if ok else None) or (body[f["param"]] if ok and natural else None)
         if rid:
@@ -578,6 +748,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--firebase-auth", help="host:port of the Firebase Auth emulator (loopback)")
     ap.add_argument("--project", default="")
     ap.add_argument("--admin-claims", help="custom claims that make an administrator, as JSON")
+    ap.add_argument("--admin-uid", help="user id of the administrator the app's synthetic settings name (Firebase Auth emulator)")
     ap.add_argument("--admin-login", help="file with {\"username\", \"password\"} of the administrator in the app's synthetic configuration")
     ap.add_argument("--hints", help="static-analysis hints: {\"GET /path\": {\"auth\": true, \"admin\": false, \"source\": {...}}}")
     ap.add_argument("--title", default="")
@@ -590,7 +761,7 @@ def main(argv: list[str] | None = None) -> None:
     notes: list[str] = []
     idents: dict = {}
     if a.firebase_auth:
-        tokens, idents = firebase_accounts(a.firebase_auth, a.project, json.loads(a.admin_claims) if a.admin_claims else None)
+        tokens, idents = firebase_accounts(a.firebase_auth, a.project, json.loads(a.admin_claims) if a.admin_claims else None, a.admin_uid)
     else:
         admin = None
         if a.admin_login:

@@ -195,7 +195,9 @@ class AutoPlan(unittest.TestCase):
         self.assertEqual(v["auth.api.me"], assertions.CHECK_DEFENDED)
         # another account deleted the record; the owner's own delete then fails: still a breach, not "unverified"
         self.assertEqual(v["api.docs.delete"], assertions.CHECK_EXPLOITED)
-        self.assertEqual(v["account.read.api.users.user_id"], assertions.CHECK_EXPLOITED)
+        # another account sees the subject's e-mail, but the API description says nothing about who may: review,
+        # never "attack succeeded" (and never "safe")
+        self.assertEqual(v["account.read.api.users.user_id"], assertions.CHECK_REVIEW)
         self.assertEqual(v["account.list.api.members"], assertions.CHECK_DEFENDED)
         # a read-back whose timestamp changes on every read is not mistaken for a change
         self.assertEqual(v["api.docs.read"], assertions.CHECK_DEFENDED)
@@ -238,6 +240,178 @@ class AutoPlan(unittest.TestCase):
                 seeded = json.load(f)
             self.assertTrue(seeded["refs"])
             self.assertNotIn("tok-", json.dumps(seeded))  # credentials never land in the seed (it is hashed into evidence)
+
+
+ACC_SPEC = {
+    "openapi": "3.0.0",
+    "paths": {
+        "/signup": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"username": {"type": "string"}, "email": {"type": "string"}, "password": {"type": "string"}},
+            "required": ["username", "email", "password"]}}}}}},
+        "/login": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"username": {"type": "string"}, "password": {"type": "string"}}}}}}}},
+        "/me": {"get": {"security": [{"bearer": []}], "responses": {"200": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"data": {"type": "object", "properties": {
+                "username": {"type": "string"}, "email": {"type": "string"}, "admin": {"type": "boolean"}}}}}}}}}}},
+        "/users": {"get": {}},
+        "/users/_debug": {"get": {}},
+        "/users/{username}/password": {"put": {"security": [{"bearer": []}], "requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"password": {"type": "string"}}, "required": ["password"]}}}}}},
+    },
+}
+
+
+def accounts_app(vuln: bool):
+    users: dict = {}
+
+    class A(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj=None):
+            body = json.dumps(obj).encode() if obj is not None else b""
+            self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+
+        def _who(self):
+            auth = self.headers.get("Authorization", "")
+            return next((u for u, d in users.items() if auth == f"Bearer t-{u}"), None)
+
+        def _body(self):
+            return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+
+        def do_GET(self):
+            who = self._who()
+            if self.path == "/openapi.json":
+                return self._send(200, ACC_SPEC)
+            if self.path == "/me":
+                return self._send(200, {"data": {"username": who, **{k: users[who][k] for k in ("email", "admin")}}}) if who else self._send(401, {})
+            if self.path == "/users":  # e-mails of every account to anyone: the spec does not say whether that is intended
+                return self._send(200, [{"username": u, "email": d["email"]} for u, d in users.items()])
+            if self.path == "/users/_debug":  # BUG (both builds): passwords in plain text to anyone
+                return self._send(200, [{"username": u, **d} for u, d in users.items()])
+            self._send(404, {})
+
+        def do_POST(self):
+            b = self._body()
+            if self.path == "/signup":
+                if b["username"] in users:
+                    return self._send(200, {"status": "fail"})
+                users[b["username"]] = {"email": b["email"], "password": b["password"], "admin": bool(vuln and b.get("admin"))}  # BUG when vuln
+                return self._send(201, {"status": "success"})
+            if self.path == "/login":  # a wrong password is a 200 with an error message: the status proves nothing
+                u = users.get(b.get("username"))
+                return self._send(200, {"auth_token": f"t-{b['username']}"} if u and u["password"] == b.get("password") else {"status": "fail"})
+            self._send(404, {})
+
+        def do_PUT(self):
+            who, name = self._who(), self.path.split("/")[2]
+            if not who:
+                return self._send(401, {})
+            if name not in users:
+                return self._send(404, {})
+            if not vuln and who != name:
+                return self._send(403, {})
+            users[name]["password"] = self._body()["password"]  # BUG when vuln: anyone changes anyone's password
+            self._send(204)
+    return A
+
+
+class AccountChecks(unittest.TestCase):
+    """Account takeover and privilege checks observe the state change (logging in, reading the privilege back),
+    never the status; exposed e-mails follow the API description, plain-text passwords are always a leak."""
+
+    def _run(self, vuln: bool) -> dict:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), accounts_app(vuln))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        target = f"http://127.0.0.1:{srv.server_address[1]}"
+        tokens, idents, notes = autoplan.app_accounts(ACC_SPEC, target, "n1")
+        self.assertEqual(set(tokens), {"subject", "other_org"}, notes)
+        plan = autoplan.build_plan(ACC_SPEC, target, set(tokens))
+        self.assertEqual(validate(plan), plan)
+        seeded = autoplan.seed(ACC_SPEC, target, tokens, plan, "n1", idents)
+        report = run(plan, {autoplan.ROLE_ENV[r]: t for r, t in tokens.items()}, attestation={"ok": True}, refs=seeded["refs"])
+        return {r["id"]: r for r in report["results"]}
+
+    def test_vulnerable_build(self):
+        r = self._run(True)
+        self.assertEqual(r["account.list.users"]["verdict"], assertions.CHECK_REVIEW)  # e-mail only, access undeclared
+        self.assertEqual(r["account.list.users._debug"]["verdict"], assertions.CHECK_EXPLOITED)  # the password itself
+        self.assertTrue(r["account.list.users._debug"]["roles"]["anonymous"]["secret_seen"])
+        pw = r["account.password.users.username.password"]
+        self.assertEqual(pw["verdict"], assertions.CHECK_EXPLOITED)
+        self.assertTrue(pw["roles"]["other_org"]["state_changed"])  # the new password logs in: observed, not inferred
+        self.assertEqual(r["account.privilege.signup"]["verdict"], assertions.CHECK_EXPLOITED)
+
+    def test_secure_build(self):
+        r = self._run(False)
+        self.assertEqual(r["account.list.users"]["verdict"], assertions.CHECK_REVIEW)
+        self.assertEqual(r["account.list.users._debug"]["verdict"], assertions.CHECK_EXPLOITED)
+        self.assertEqual(r["account.password.users.username.password"]["verdict"], assertions.CHECK_DEFENDED)
+        self.assertEqual(r["account.privilege.signup"]["verdict"], assertions.CHECK_DEFENDED)  # the field was ignored
+
+    def test_identity_exposure_rules(self):
+        rv = assertions.role_verdict
+        self.assertEqual(rv("deny", "anonymous", 200, True, "scope", None, False, "identity", True), assertions.EXPLOITED)
+        self.assertEqual(rv("deny", "anonymous", 200, True, "scope", None, False, "identity", False), assertions.REVIEW)
+        self.assertEqual(rv("deny", "other_org", 200, True, "marker", None, False, "identity", True), assertions.REVIEW)
+        self.assertEqual(rv("deny", "other_org", 200, False, "marker", None, True, "identity", False), assertions.EXPLOITED)
+        self.assertEqual(rv("deny", "anonymous", 200, False, "privilege", None), assertions.INCONCLUSIVE)  # unreadable is not safe
+
+    def test_privilege_checks_need_a_read_back(self):
+        raw = {"version": 1, "target": "http://127.0.0.1:1", "roles": {"anonymous": None},
+               "checks": [{"id": "p", "kind": "privilege_escalation", "method": "POST", "path": "/signup", "disposable": True,
+                           "allow_proof": "privilege", "expect": {"anonymous": "deny"}, "body": {},
+                           "state": {"login": "/login", "fields": {"username": "x", "password": "y"}}}]}
+        with self.assertRaises(PlanError):
+            validate(raw)
+        raw["checks"][0]["state"].update({"me": "http://evil/", "field": "admin"})
+        with self.assertRaises(PlanError):
+            validate(raw)
+        raw["checks"][0]["state"]["me"] = "/me"
+        self.assertEqual(validate(raw)["checks"][0]["state"]["field"], "admin")
+        for bad in ({"login": "/login", "fields": {"username": "x"}, "me": None, "field": "admin"},  # never read back
+                    {"probe": "http://127.0.0.1:1/x", "field": "admin"}):
+            raw["checks"][0]["state"] = bad
+            with self.assertRaises(PlanError):
+                validate(raw)
+
+    def test_sign_up_without_required_list_still_gets_identity_and_password(self):
+        schema = {"type": "object", "properties": {"username": {"type": "string"}, "password": {"type": "string"},
+                                                   "email": {"type": "string"}, "color": {"type": "string"}}}
+        body = autoplan.synth({}, schema, autoplan.marker("a"), nonce="n")
+        self.assertEqual(set(body), {"username", "password", "email"})  # no made-up colour
+
+    def test_validation_errors_repair_the_record_body(self):
+        schema = {"type": "object", "properties": {"kind": {"type": "string"}, "color": {"type": "string"}, "title": {"type": "string"}}}
+        body = {"kind": "x", "color": "VULNIX-SYN-0123456789abcdef", "junk": 1}
+        resp = {"detail": [{"type": "literal_error", "loc": ["body", "kind"], "ctx": {"expected": "'session'"}},
+                           {"type": "string_too_long", "loc": ["body", "color"], "ctx": {"max_length": 7}},
+                           {"type": "missing", "loc": ["body", "title"]}, {"type": "extra_forbidden", "loc": ["body", "junk"]}]}
+        fixed = autoplan._repair({}, schema, body, resp, autoplan.marker("x"))
+        self.assertEqual((fixed["kind"], len(fixed["color"]), fixed["title"]), ("session", 7, autoplan.marker("x")))
+        self.assertNotIn("junk", fixed)
+        self.assertIsNone(autoplan._repair({}, schema, body, {"detail": "nope"}, "m"))
+
+    def test_privilege_values_unknown_are_never_safe(self):
+        from aegis.local_validation.runner import _privilege
+        for v in (True, 1, "1", "true", "admin", "SuperAdmin", ["user", "admin"]):
+            self.assertEqual(_privilege(v), "granted", v)
+        for v in (False, 0, None, "user", "", ["member"]):
+            self.assertEqual(_privilege(v), "not-granted", v)
+        for v in (7, "editor", {"x": 1}, ["editor"]):
+            self.assertEqual(_privilege(v), "unreadable", v)
+
+    def test_password_body_changes_only_the_password(self):
+        spec = {**ACC_SPEC, "paths": {**ACC_SPEC["paths"], "/users/{username}/password": {"put": {"requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"current_password": {"type": "string"}, "new_password": {"type": "string"},
+                                             "email": {"type": "string"}, "is_active": {"type": "boolean"}}, "required": ["new_password"]}}}}}}}}
+        plan = autoplan.build_plan(spec, "http://127.0.0.1:1", {"subject", "other_org"})
+        c = next(x for x in plan["checks"] if x["kind"] == "account_takeover")
+        self.assertEqual(set(c["body"]), {"current_password", "new_password"})  # no e-mail change, no deactivation
+        self.assertEqual(c["body"]["current_password"], autoplan.SUBJECT_PASSWORD)
+        self.assertEqual(c["state"]["fields"]["password"], c["body"]["new_password"])
 
 
 if __name__ == "__main__":

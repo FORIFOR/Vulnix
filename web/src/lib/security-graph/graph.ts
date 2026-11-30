@@ -14,7 +14,7 @@ export type CheckStatus = "action" | "review" | "static_ok" | "unverified" | "no
 /** What an isolated runtime check observed for one A2B item (synthetic data, loopback copy of the app). */
 export type RuntimeObservation = {
   verdict: "defended" | "exploited" | "unauthorized_success" | "review" | "unverified";
-  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; state_changed?: boolean | null; verdict: string }>;
+  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; secret_seen?: boolean; state_changed?: boolean | null; verdict: string }>;
   checkId: string; planSha256: string; reportSha256: string; environment: string; finishedAt: string;
   /** the status the static analysis gave before the runtime result was applied */
   staticStatus: CheckStatus;
@@ -163,10 +163,10 @@ export type RuntimeReport = {
   attestation?: { ok: boolean; egress?: { ok: boolean }; application?: { ok: boolean; problems?: string[] } };
   bindings?: { source?: { sha256: string; files: number; prefix: string } | null; seed_sha256?: string | null; plan_sha256: string; attestation_sha256: string };
   results: { id: string; kind: string; method: string; path: string; verdict: RuntimeObservation["verdict"];
-    roles: RuntimeObservation["roles"] }[];
+    roles: RuntimeObservation["roles"]; exposure?: "identity"; declared_auth?: boolean }[];
 };
 const RUNTIME_KIND: Record<string, A2BKind> = { authentication: "authentication", information_exposure: "authentication", object_ownership: "object_ownership",
-  tenant_isolation: "object_ownership", function_level: "function_level" };
+  tenant_isolation: "object_ownership", function_level: "function_level", account_takeover: "object_ownership", privilege_escalation: "function_level" };
 
 /** A result is shown only for the code it was measured on and from an environment that confirmed its isolation. */
 export async function checkRuntimeBinding(report: RuntimeReport, files: { path: string; bytes: () => Promise<ArrayBuffer> }[]): Promise<void> {

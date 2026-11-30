@@ -19,8 +19,13 @@ CHECK_SUCCEEDED = "unauthorized_success"
 
 
 def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, allow_proof: str = "marker",
-                 state_changed: bool | None = None) -> str:
-    """state_changed: whether the test database record changed during this request (None: no probe)."""
+                 state_changed: bool | None = None, secret_seen: bool = False, exposure: str | None = None,
+                 declared_auth: bool = False) -> str:
+    """state_changed: whether the test database record changed during this request (None: no probe).
+    secret_seen: the subject's synthetic password (a secret no other caller may ever receive) was in the response.
+    exposure "identity": the marker sits in the account's own identity data (its e-mail address). Who may see that
+    is the application's decision; only when the API description declares authentication for the operation is an
+    anonymous caller seeing it a breach. Otherwise it is left for review, never called an attack."""
     if expect == "allow":
         if status is None or not 200 <= status < 300:
             return BASELINE_FAILED
@@ -28,6 +33,16 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
             return BASELINE_FAILED
         return ALLOWED if (marker_seen or allow_proof == "status" or state_changed) else BASELINE_FAILED
     # expected deny: a change to the record or protected data in the response is a breach, whatever the status
+    if secret_seen:
+        return EXPLOITED
+    if marker_seen and exposure == "identity" and not (role == "anonymous" and declared_auth):
+        return REVIEW
+    if allow_proof == "privilege":
+        # the request itself (signing up) is open to anyone; the breach is only the privilege the new account got,
+        # read back through the application as that account
+        if state_changed:
+            return EXPLOITED
+        return DEFENDED if state_changed is False and status is not None and status < 500 else INCONCLUSIVE
     if marker_seen or state_changed:
         return EXPLOITED
     if status is None:

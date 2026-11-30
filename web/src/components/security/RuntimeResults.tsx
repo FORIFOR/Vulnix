@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import type { RuntimeReport } from "@/lib/security-graph/graph";
 
 /** A finished runtime run, as the host recomputed it (verdicts never come from the isolated machine itself). */
@@ -17,7 +17,8 @@ const VERDICT: Record<string, { label: string; tone: string; dot: string }> = {
 const ORDER = ["exploited", "unauthorized_success", "review", "defended", "unverified"];
 const ROLE: Record<string, string> = { subject: "本人", other_org: "他人のアカウント", same_org: "同じ組織の別アカウント", anonymous: "未ログイン", admin: "管理者", member: "メンバー" };
 const KIND: Record<string, string> = { object_ownership: "他人のデータ（所有者の確認）", authentication: "ログインの確認", function_level: "管理機能の権限",
-  information_exposure: "一覧・応答からの漏えい", tenant_isolation: "組織の分離" };
+  information_exposure: "一覧・応答からの漏えい", tenant_isolation: "組織の分離", account_takeover: "アカウントの乗っ取り（パスワード変更）",
+  privilege_escalation: "権限の昇格（登録時の権限指定）" };
 const ROLE_RESULT: Record<string, string> = { allowed: "許可（正常）", defended: "拒否（防御）", exploited: "データ取得・改変", succeeded: "要求が成功",
   review: "要確認", inconclusive: "判定不能", baseline_failed: "本人でも失敗" };
 const FIX: Record<string, string> = {
@@ -26,7 +27,33 @@ const FIX: Record<string, string> = {
   authentication: "このルートにログイン必須の確認（認証の依存関係・デコレーター）を付け、未ログインには 401 を返します。",
   function_level: "管理者ロールの確認を画面ではなく API 側で行い、一般の利用者には 403 を返します。",
   tenant_isolation: "検索条件に組織 ID を必ず含め、他の組織の記録には 404 を返します。",
+  account_takeover: "パスワード変更では、対象のアカウントをURLの値ではなくログイン中の利用者から決め、現在のパスワードの再入力を求めます。他人のアカウントには 403 を返します。",
+  privilege_escalation: "登録・更新の入力から権限の項目（admin、role など）を受け付けないよう、受け取る項目を許可リストで限定します。権限の付与は管理者用の別の処理に分けます。",
 };
+const SECRET_FIX = "応答からパスワード（ハッシュ値も含む）を除き、デバッグ用のエンドポイントは本番の構成で無効にします。パスワードは平文で保存せず、bcrypt などで保存します。";
+
+/** What a refused caller achieved, from the measured evidence (never from the status alone). */
+function effectOf(r: Result): string {
+  const denied = Object.values(r.roles ?? {}).filter((o) => o.expect === "deny");
+  if (denied.some((o) => o.secret_seen)) return "本人のパスワードを平文で取得できた";
+  if (r.kind === "account_takeover" && denied.some((o) => o.state_changed)) return "本人のパスワードを書き換え、新しいパスワードでログインできた";
+  if (r.kind === "privilege_escalation" && denied.some((o) => o.state_changed)) return "登録時に自分へ管理者権限を付与できた";
+  if (denied.some((o) => o.state_changed)) return "本人の記録を変更・削除できた";
+  if (denied.some((o) => o.marker_seen)) return "本人の合成データを取得できた";
+  return "拒否されるべき要求が成功した";
+}
+function fixOf(r: Result): string {
+  return Object.values(r.roles ?? {}).some((o) => o.expect === "deny" && o.secret_seen) ? SECRET_FIX : FIX[r.kind] ?? "期待どおりに拒否するよう、API側で権限を確認します。";
+}
+/** Why a check is "review" rather than an attack or a defence. */
+function reviewReason(r: Result): string | null {
+  if (r.verdict !== "review") return null;
+  const sawIdentity = Object.values(r.roles ?? {}).some((o) => o.expect === "deny" && o.marker_seen);
+  if (r.exposure === "identity" && sawIdentity) return r.declared_auth
+    ? "ログイン済みの他人に本人のメールアドレスが見えました。API仕様は認証を求めていますが、他人に見せてよいかは書かれていないため、攻撃成立とも安全とも判定していません。"
+    : "本人のメールアドレスが見えました。API仕様にこの操作の公開範囲（認証の要否）の記載がないため、攻撃成立とは断定せず要確認としています。仕様で非公開なら修正が必要です。";
+  return "拒否されるべき呼び出し元の要求が成功しましたが、本人のデータの取得や記録の変化は観測していません。";
+}
 
 function attackOutcome(v: string): string {
   return v === "exploited" ? "データ取得・改変" : v === "succeeded" ? "要求が成功" : v === "defended" ? "拒否（防御）" : "判定不能・要確認";
@@ -45,7 +72,7 @@ function Sankey({ results }: { results: Result[] }) {
     return [...m.entries()];
   });
   // labels sit beside their bar on the outer columns and above it in the middle, so none of them cross
-  const W = 760, H = Math.max(180, flows.length * 16), colX = [8, 330, 600], nodeW = 10, gap = 22;
+  const W = 760, H = Math.min(420, Math.max(180, flows.length * 16)), colX = [8, 330, 600], nodeW = 10, gap = 22;
   const unit = (H - 16 - gap * 5) / flows.length;
   const pos = cols.map((col) => {
     let y = 16; const out = new Map<string, { y: number; h: number; off: number; offIn: number }>();
@@ -94,10 +121,11 @@ function Evidence({ r }: { r: Result }) {
     <div className="overflow-x-auto">
       <table className="w-full min-w-[420px] text-xs">
         <thead className="text-left text-zinc-500"><tr><th className="py-1 pr-2 font-normal">呼び出し元</th><th className="pr-2 font-normal">期待</th>
-          <th className="pr-2 font-normal">応答</th><th className="pr-2 font-normal">合成データ</th><th className="pr-2 font-normal">記録の変化</th><th className="font-normal">判定</th></tr></thead>
+          <th className="pr-2 font-normal">応答</th><th className="pr-2 font-normal">合成データ</th><th className="pr-2 font-normal">パスワード</th><th className="pr-2 font-normal">状態の変化</th><th className="font-normal">判定</th></tr></thead>
         <tbody>{roles.map(([role, o]) => <tr key={role} className="border-t border-zinc-100 dark:border-zinc-800">
           <td className="py-1 pr-2">{ROLE[role] ?? role}</td><td className="pr-2">{o.expect === "allow" ? "許可" : "拒否"}</td>
           <td className="pr-2 font-mono">{o.status ?? "—"}</td><td className="pr-2">{o.marker_seen ? "含まれていた" : "なし"}</td>
+          <td className={`pr-2 ${o.secret_seen ? "font-medium text-red-700 dark:text-red-300" : ""}`}>{o.secret_seen ? "平文で含まれていた" : "—"}</td>
           <td className="pr-2">{o.state_changed === true ? "変わった" : o.state_changed === false ? "変わらない" : "—"}</td>
           <td className={o.verdict === "exploited" || o.verdict === "succeeded" ? "font-medium text-red-700 dark:text-red-300" : ""}>{ROLE_RESULT[o.verdict] ?? o.verdict}</td></tr>)}</tbody>
       </table>
@@ -105,11 +133,116 @@ function Evidence({ r }: { r: Result }) {
   );
 }
 
+function attackersOf(r: Result): string[] {
+  return Object.entries(r.roles ?? {}).filter(([, o]) => o.expect === "deny" && (o.verdict === "exploited" || o.verdict === "succeeded")).map(([role]) => role);
+}
+
+const CELL: Record<string, { label: string; cls: string }> = {
+  allowed: { label: "許可", cls: "bg-sky-50 text-sky-800 dark:bg-sky-950/50 dark:text-sky-200" },
+  defended: { label: "拒否", cls: "bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200" },
+  exploited: { label: "突破", cls: "bg-red-600 font-semibold text-white" },
+  succeeded: { label: "成功", cls: "bg-orange-500 font-semibold text-white" },
+  review: { label: "要確認", cls: "bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200" },
+  inconclusive: { label: "不明", cls: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300" },
+  baseline_failed: { label: "本人も失敗", cls: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300" },
+};
+const ROLE_ORDER = ["subject", "admin", "same_org", "member", "other_org", "anonymous"];
+
+/** Operation × caller: what each caller was expected to get and what it measured (the A2B permission matrix). */
+const LIMIT = 15;
+const calm = (v: string) => v === "defended";
+
+function More({ hidden, all, setAll }: { hidden: number; all: boolean; setAll: (v: boolean) => void }) {
+  if (hidden <= 0 && !all) return null;
+  return <button type="button" onClick={() => setAll(!all)} className="text-xs text-zinc-600 underline underline-offset-2 hover:text-zinc-900 dark:text-zinc-300">
+    {all ? "問題のある行だけ表示" : `すべて表示（ほか ${hidden} 件）`}</button>;
+}
+
+function Matrix({ results: every }: { results: Result[] }) {
+  const [all, setAll] = useState(false);
+  // problems first: a long run shows the rows that need attention, the confirmed defences on request
+  const focus = every.filter((x) => !calm(x.verdict));
+  const results = all ? every : (focus.length ? focus : every).slice(0, LIMIT);
+  const roles = ROLE_ORDER.filter((r) => every.some((x) => x.roles && r in x.roles));
+  if (!roles.length) return null;
+  return (
+    <figure className="space-y-1">
+      <figcaption className="text-xs text-zinc-500">権限マトリクス（行＝操作、列＝呼び出し元。枠線＝本来は拒否されるべき呼び出し元）</figcaption>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[360px] border-separate border-spacing-0.5 text-xs">
+          <thead><tr><th className="py-1 pr-2 text-left font-normal text-zinc-500">操作</th>
+            {roles.map((r) => <th key={r} className="px-1 font-normal text-zinc-500">{ROLE[r] ?? r}</th>)}</tr></thead>
+          <tbody>{results.map((x) => <tr key={x.id}>
+            <td className="max-w-[120px] truncate py-0.5 pr-2 font-mono sm:max-w-[260px]" title={`${x.method} ${x.path}`}>{x.method} {x.path}</td>
+            {roles.map((r) => {
+              const o = x.roles?.[r];
+              if (!o) return <td key={r} className="text-center text-zinc-300 dark:text-zinc-700">·</td>;
+              const c = CELL[o.verdict] ?? CELL.inconclusive;
+              return <td key={r} title={`${o.expect === "allow" ? "期待：許可" : "期待：拒否"}／応答 ${o.status ?? "なし"}`}
+                className={`rounded px-1 py-0.5 text-center ${c.cls} ${o.expect === "deny" ? "ring-1 ring-inset ring-zinc-300 dark:ring-zinc-600" : ""}`}>{c.label}</td>;
+            })}
+          </tr>)}</tbody>
+        </table>
+      </div>
+      <More hidden={every.length - results.length} all={all} setAll={setAll} />
+    </figure>
+  );
+}
+
+/** Attacker → request → effect → what was hit, for every measured breach: one graph, shared nodes merged. */
+function AttackGraph({ attacks }: { attacks: Result[] }) {
+  const arrow = `vx-arrow-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
+  if (!attacks.length) return null;
+  const target = (r: Result) => r.kind === "account_takeover" || r.kind === "privilege_escalation" || r.exposure === "identity" || r.id.startsWith("account.")
+    ? "本人のアカウント" : r.kind === "function_level" || r.kind === "authentication" ? "管理機能・保護されたAPI" : "本人の記録";
+  const cols: string[][] = [[], [], [], []];
+  const edges: { a: [number, string]; b: [number, string]; red: boolean }[] = [];
+  const add = (i: number, v: string) => { if (!cols[i].includes(v)) cols[i].push(v); };
+  for (const r of attacks) {
+    const req = `${r.method} ${r.path}`, eff = effectOf(r), tgt = target(r), red = r.verdict === "exploited";
+    for (const role of attackersOf(r)) { add(0, ROLE[role] ?? role); edges.push({ a: [0, ROLE[role] ?? role], b: [1, req], red }); }
+    add(1, req); add(2, eff); add(3, tgt);
+    edges.push({ a: [1, req], b: [2, eff], red }, { a: [2, eff], b: [3, tgt], red });
+  }
+  const W = 760, rowH = 46, H = Math.max(...cols.map((c) => c.length)) * rowH + 30;
+  const colX = [10, 160, 420, 640], boxW = [120, 230, 190, 110];
+  const y = (i: number, v: string) => 30 + cols[i].indexOf(v) * rowH + (H - 30 - cols[i].length * rowH) / 2;
+  const seen = new Set<string>();
+  return (
+    <figure className="space-y-1">
+      <figcaption className="text-xs text-zinc-500">攻撃経路グラフ（攻撃者 → 要求 → 実測した影響 → 被害を受けたもの）</figcaption>
+      {/* narrow screens: each path as a vertical chain */}
+      <ol className="space-y-2 sm:hidden">{attacks.map((r) => (
+        <li key={r.id} className="rounded-lg border border-zinc-200 p-2 text-xs dark:border-zinc-800">
+          {[attackersOf(r).map((role) => ROLE[role] ?? role).join("・"), `${r.method} ${r.path}`, effectOf(r), target(r)].map((v, i) => <div key={i}>
+            {i > 0 && <div aria-hidden className="pl-3 leading-3 text-red-500">↓</div>}
+            <div className={`rounded-md px-2 py-1 ${i === 1 ? "break-all font-mono" : ""} ${i === 2 ? "bg-red-50 text-red-800 dark:bg-red-950 dark:text-red-200" : "bg-zinc-50 dark:bg-zinc-900"}`}>{v}</div>
+          </div>)}
+        </li>))}</ol>
+      <div className="hidden overflow-x-auto sm:block">
+        <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="攻撃経路グラフ" className="w-full min-w-[620px]">
+          <defs><marker id={arrow} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#dc2626" /></marker></defs>
+          {["攻撃者", "要求", "影響（実測）", "対象"].map((t, i) => <text key={t} x={colX[i]} y={14} fontSize={10} className="fill-zinc-400">{t}</text>)}
+          {edges.map((e) => {
+            const k = `${e.a.join()}>${e.b.join()}`; if (seen.has(k)) return null; seen.add(k);
+            const x0 = colX[e.a[0]] + boxW[e.a[0]], y0 = y(e.a[0], e.a[1]) + 15, x1 = colX[e.b[0]] - 2, y1 = y(e.b[0], e.b[1]) + 15, mx = (x0 + x1) / 2;
+            return <path key={k} d={`M${x0},${y0} C${mx},${y0} ${mx},${y1} ${x1},${y1}`} fill="none" stroke={e.red ? "#dc2626" : "#ea580c"} strokeWidth={1.5} markerEnd={`url(#${arrow})`} />;
+          })}
+          {cols.map((c, i) => c.map((v) => <g key={`${i}${v}`}>
+            <rect x={colX[i]} y={y(i, v)} width={boxW[i]} height={30} rx={6}
+              className={i === 2 ? "fill-red-50 stroke-red-300 dark:fill-red-950 dark:stroke-red-800" : "fill-white stroke-zinc-300 dark:fill-zinc-900 dark:stroke-zinc-700"} />
+            <foreignObject x={colX[i] + 4} y={y(i, v) + 2} width={boxW[i] - 8} height={26}>
+              <div className={`flex h-full items-center text-[10px] leading-tight ${i === 1 ? "font-mono" : ""} ${i === 2 ? "text-red-800 dark:text-red-200" : "text-zinc-700 dark:text-zinc-200"}`}
+                style={{ overflow: "hidden", wordBreak: "break-all" }}>{v}</div>
+            </foreignObject></g>))}
+        </svg>
+      </div>
+    </figure>
+  );
+}
+
 function pathOf(r: Result): string {
-  const attacker = Object.entries(r.roles ?? {}).filter(([, o]) => o.expect === "deny" && (o.verdict === "exploited" || o.verdict === "succeeded")).map(([role]) => ROLE[role] ?? role);
-  const effect = Object.values(r.roles ?? {}).some((o) => o.expect === "deny" && o.state_changed) ? "本人の記録を変更・削除できた"
-    : Object.values(r.roles ?? {}).some((o) => o.expect === "deny" && o.marker_seen) ? "本人の合成データを取得できた" : "拒否されるべき要求が成功した";
-  return `${attacker.join("・") || "—"} → ${r.method} ${r.path} → ${effect}`;
+  return `${attackersOf(r).map((x) => ROLE[x] ?? x).join("・") || "—"} → ${r.method} ${r.path} → ${effectOf(r)}`;
 }
 
 /**
@@ -130,6 +263,11 @@ export function RuntimeResults({ run, title, previous }: { run: RuntimeRun; titl
   const attacks = sorted.filter((r) => r.verdict === "exploited" || r.verdict === "unauthorized_success");
   const before = useMemo(() => new Map((previous?.run.results ?? []).map((r) => [r.id, r])), [previous]);
   const compared = previous ? sorted.filter((r) => before.has(r.id)) : [];
+  const [allCompared, setAllCompared] = useState(false);
+  const [allShown, setAllShown] = useState(false);
+  const changed = compared.filter((r) => before.get(r.id)!.verdict !== r.verdict);
+  const comparedView = allCompared ? compared : (changed.length ? changed : compared).slice(0, LIMIT);
+  const shownView = allShown || filter ? shown : shown.slice(0, Math.max(LIMIT, shown.filter((r) => !calm(r.verdict)).length));
   return (
     <section aria-label="実行時検証の結果" className="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -145,36 +283,45 @@ export function RuntimeResults({ run, title, previous }: { run: RuntimeRun; titl
             <span className="block text-[11px] text-zinc-500">{label}</span><span className="text-xl font-semibold tabular-nums">{n}</span></button>;
         })}
       </div>
-      <p className="text-xs text-zinc-500">「攻撃成立」は拒否されるべき呼び出し元が本人の合成データを取得・変更できたことを実測したもの、「権限外の要求が成功」はデータの取得までは確認していないもの、「防御確認済み」は本人では成功し、それ以外は拒否されたことを隔離環境で確認したものです。静的解析の指摘とは別に表示しています。</p>
+      <p className="text-xs text-zinc-500">「攻撃成立」は拒否されるべき呼び出し元が本人の合成データを取得・変更できたことを実測したもの、「権限外の要求が成功」はデータの取得までは確認していないもの、「防御確認済み」は本人では成功し、それ以外は拒否されたことを隔離環境で確認したものです。「要確認」は、見えた情報を公開してよいかがAPI仕様から判断できないものです。パスワード変更や権限は、応答コードではなく、新しいパスワードでのログインや権限の読み戻しで確かめています。静的解析の指摘とは別に表示しています。</p>
 
       {attacks.length > 0 && <div className="space-y-2">
         <h4 className="text-sm font-semibold">成立した攻撃経路</h4>
         <ol className="space-y-2">{attacks.map((r) => <li key={r.id} className="rounded-lg border border-red-100 p-3 dark:border-red-900/60">
           <div className="flex flex-wrap items-center gap-2"><Badge v={r.verdict} /><span className="text-xs text-zinc-500">{KIND[r.kind] ?? r.kind}</span></div>
           <p className="mt-1 break-words font-mono text-xs">{pathOf(r)}</p>
-          <p className="mt-2 text-xs"><span className="font-medium">修正方法：</span>{FIX[r.kind] ?? "期待どおりに拒否するよう、API側で権限を確認します。"}</p>
+          <p className="mt-2 text-xs"><span className="font-medium">修正方法：</span>{fixOf(r)}</p>
         </li>)}</ol>
       </div>}
 
+      <AttackGraph attacks={attacks} />
+
       <Sankey results={run.results} />
+
+      <Matrix results={sorted} />
 
       {previous && compared.length > 0 && <div className="space-y-1">
         <h4 className="text-sm font-semibold">比較：{previous.title} → {title}</h4>
-        <ul className="divide-y divide-zinc-100 text-xs dark:divide-zinc-800">{compared.map((r) => {
+        <ul className="divide-y divide-zinc-100 text-xs dark:divide-zinc-800">{comparedView.map((r) => {
           const b = before.get(r.id)!;
-          return <li key={r.id} className="flex flex-wrap items-center gap-2 py-1.5"><code className="min-w-0 flex-1 break-all">{r.method} {r.path}</code>
+          return <li key={r.id} className="flex flex-wrap items-center gap-2 py-1.5"><code className="min-w-0 basis-full break-all sm:basis-0 sm:flex-1">{r.method} {r.path}</code>
             <Badge v={b.verdict} /><span aria-hidden>→</span><Badge v={r.verdict} />{b.verdict !== r.verdict && <span className="text-zinc-500">変化あり</span>}</li>;
         })}</ul>
+        {changed.length > 0 && !allCompared && <p className="text-xs text-zinc-500">結果が変わった {changed.length} 件を表示（変化なし {compared.length - changed.length} 件）</p>}
+        <More hidden={compared.length - comparedView.length} all={allCompared} setAll={setAllCompared} />
       </div>}
 
       <div className="space-y-1">
         <h4 className="text-sm font-semibold">検証した項目{filter ? `（${VERDICT[filter]?.label}）` : ""}</h4>
-        <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">{shown.map((r) => <li key={r.id} className="py-2">
+        <ul className="divide-y divide-zinc-100 dark:divide-zinc-800">{shownView.map((r) => <li key={r.id} className="py-2">
           <button type="button" aria-expanded={open === r.id} onClick={() => setOpen(open === r.id ? null : r.id)} className="flex w-full flex-wrap items-center gap-2 text-left">
-            <Badge v={r.verdict} /><code className="min-w-0 flex-1 break-all text-xs">{r.method} {r.path}</code><span className="text-xs text-zinc-500">{KIND[r.kind] ?? r.kind}</span></button>
+            <Badge v={r.verdict} /><span className="text-xs text-zinc-500 sm:order-last">{KIND[r.kind] ?? r.kind}</span>
+            <code className="min-w-0 basis-full break-all text-xs sm:basis-0 sm:flex-1">{r.method} {r.path}</code></button>
           {open === r.id && <div className="mt-2 space-y-2 pl-1"><Evidence r={r} />
-            {(r.verdict === "exploited" || r.verdict === "unauthorized_success") && <p className="text-xs"><span className="font-medium">修正方法：</span>{FIX[r.kind]}</p>}</div>}
+            {reviewReason(r) && <p className="text-xs text-amber-800 dark:text-amber-200">{reviewReason(r)}</p>}
+            {(r.verdict === "exploited" || r.verdict === "unauthorized_success") && <p className="text-xs"><span className="font-medium">修正方法：</span>{fixOf(r)}</p>}</div>}
         </li>)}</ul>
+        <More hidden={shown.length - shownView.length} all={allShown} setAll={setAllShown} />
       </div>
       {!!run.unplanned?.length && <details className="text-xs"><summary className="cursor-pointer">計画を作れなかった操作 {run.unplanned.length}件（評価から除外せず記録）</summary>
         <ul className="mt-1 space-y-0.5">{run.unplanned.map((u, i) => <li key={i}><code>{u.method} {u.path}</code>：{u.reason}</li>)}</ul></details>}

@@ -51,7 +51,71 @@ def isolate() -> dict:
     return state
 
 
-def database(app: dict) -> None:
+def _port_open(port: int) -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def emulators(app: dict, dyn: Path) -> None:
+    """Firestore and Firebase Auth: the official emulators on loopback for a demo-* project (never a real project),
+    and a synthetic service-account file (its key is generated here and signs nothing outside this container)."""
+    fb = app["firebase"]
+    if not re.fullmatch(r"demo-[a-z0-9-]{1,30}", fb["project"]):
+        raise SystemExit("only demo-* (emulator-only) projects")
+    sa = Path(app["env"]["GOOGLE_APPLICATION_CREDENTIALS"])
+    if not sa.exists():
+        key = _run(["openssl", "genrsa", "2048"]).stdout
+        if "PRIVATE KEY" not in key:
+            raise SystemExit("the synthetic service-account key could not be made")
+        old = os.umask(0o077)
+        try:
+            sa.write_text(json.dumps({"type": "service_account", "project_id": fb["project"], "private_key_id": "synthetic", "private_key": key,
+                                      "client_email": f"synthetic@{fb['project']}.iam.gserviceaccount.com", "client_id": "0",
+                                      "token_uri": "http://127.0.0.1:9/token"}))
+        finally:
+            os.umask(old)
+    if not _port_open(9023):  # Cloud Storage: a stand-in that answers at once (no retries against a closed port)
+        with open(dyn / "stub_storage.log", "ab") as log:
+            subprocess.Popen([sys.executable, "-m", "aegis.local_validation.stub_storage", "9023"], cwd=str(HERE.parent.parent), stdout=log,
+                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(20):
+            if _port_open(9023):
+                break
+            time.sleep(0.2)
+    if _port_open(8080) and _port_open(9099):
+        return
+    emu = dyn.parent / "emu"
+    emu.mkdir(exist_ok=True)
+    conf = {"emulators": {"firestore": {"host": "127.0.0.1", "port": 8080}, "auth": {"host": "127.0.0.1", "port": 9099},
+                          "ui": {"enabled": False}, "hub": {"host": "127.0.0.1", "port": 4400}, "logging": {"host": "127.0.0.1", "port": 4500}}}
+    rules = fb.get("rules")
+    if rules and not rules.startswith("/") and ".." not in rules and (Path(app["cwd"]) / rules).is_file():
+        (emu / "firestore.rules").write_text((Path(app["cwd"]) / rules).read_text())
+        conf["firestore"] = {"rules": "firestore.rules"}
+    (emu / "firebase.json").write_text(json.dumps(conf))
+    env = {"HOME": os.environ.get("HOME", "/root"), "PATH": "/usr/bin:/bin", "CI": "1", "NO_UPDATE_NOTIFIER": "1", "LANG": "C.UTF-8"}
+    with open(dyn / "emulators.log", "ab") as log:
+        p = subprocess.Popen([os.path.expanduser("~/fb/node_modules/.bin/firebase"), "emulators:start", "--only", "firestore,auth",
+                              "--project", fb["project"]], cwd=emu, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+    (dyn / "emulators.pid").write_text(str(p.pid))
+    for _ in range(120):
+        if _port_open(8080) and _port_open(9099):
+            return
+        if p.poll() is not None:
+            raise SystemExit("the Firebase emulators exited on start (see emulators.log)")
+        time.sleep(1)
+    raise SystemExit("the Firebase emulators did not start within 120 s")
+
+
+def database(app: dict, dyn: Path | None = None) -> None:
+    if app["database"] == "firebase":
+        emulators(app, dyn)
+        return
     if app["database"] != "postgres":
         return
     if _run([*SUDO, "systemctl", "start", "postgresql"]).returncode != 0:
@@ -153,10 +217,10 @@ def prepare(slot: str) -> dict:
     dyn = base / "dyn"
     app = json.loads((dyn / "app.json").read_text())
     app["cwd"], app["venv"] = os.path.expanduser(app["cwd"]), os.path.expanduser(app["venv"])
-    app["env"] = {k: v.replace("sqlite:///~/", f"sqlite:///{Path.home()}/") for k, v in app["env"].items()}
+    app["env"] = {k: os.path.expanduser(v) if v.startswith("~/") else v.replace("sqlite:///~/", f"sqlite:///{Path.home()}/") for k, v in app["env"].items()}
     t0 = time.time()
     isolate()
-    database(app)
+    database(app, dyn)
     root = app["cwd"]
     # the same digest the runner checks (same prefix), so "the running app was started from this code" holds
     now = attest.source_manifest(root, app.get("source_prefix", ""))["sha256"]
@@ -173,7 +237,10 @@ def prepare(slot: str) -> dict:
         raise SystemExit("the application serves no API description (OpenAPI) at the usual paths")
     inits = init_endpoints(target, spec, dyn)
     args = ["--target", target, "--out-dir", str(dyn), "--openapi", where, "--title", f"{slot} (isolated copy) A2B"]
-    if (dyn / "admin.json").exists():
+    if app.get("firebase"):
+        fb = app["firebase"]
+        args += ["--firebase-auth", "127.0.0.1:9099", "--project", fb["project"], "--admin-uid", fb["admin_uid"]]
+    elif (dyn / "admin.json").exists():
         args += ["--admin-login", str(dyn / "admin.json")]
     import contextlib
     import io

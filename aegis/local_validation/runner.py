@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from . import assertions, attest
+from .autoplan import _token
 from .plan import PlanError, digest, validate
 
 MAX_BODY = 2 * 1024 * 1024
@@ -64,13 +65,13 @@ def _request(opener, target: str, check: dict, token: str | None, timeout: float
         return None, b"", time.monotonic() - started
 
 
-def _resolve(params: dict, refs: dict) -> dict | None:
+def _resolve(params: dict, refs: dict, allowed: str = r"[A-Za-z0-9_.:-]{1,128}") -> dict | None:
     """Fixed values as they are; "seed:<name>" from this run's synthetic records. None when a record is missing."""
     out = {}
     for k, v in params.items():
         if v.startswith("seed:"):
             r = refs.get(v[5:])
-            if not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", r):
+            if not isinstance(r, str) or not re.fullmatch(allowed, r):
                 return None
             v = r
         out[k] = v
@@ -99,10 +100,86 @@ def _resolve_body(body, refs: dict):
     return False if missing else out
 
 
+def _find(obj, field: str, depth: int = 0):
+    if isinstance(obj, dict):
+        if field in obj:
+            return True, obj[field]
+        for v in obj.values():
+            if depth < 3:
+                hit = _find(v, field, depth + 1)
+                if hit[0]:
+                    return hit
+    return False, None
+
+
+def _login_probe(opener, state: dict, timeout: float, target: str) -> str:
+    """Log in with the synthetic credentials: "token" when the application issued one (a 200 with an error message is
+    not a login), else "refused:<status>". With "me"/"field": "granted" / "not-granted" for the account's privilege,
+    "unreadable" when the field could not be read."""
+    from urllib.parse import urlencode
+    form = state.get("form")
+    data = urlencode(state["fields"]).encode() if form else json.dumps(state["fields"]).encode()
+    req = urllib.request.Request(target + state["login"], data=data, method="POST")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded" if form else "application/json")
+    req.add_header("Accept", "application/json")
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            status, body = r.status, r.read(MAX_BODY)
+    except urllib.error.HTTPError as e:
+        try:
+            status, body = e.code, e.read(MAX_BODY)
+        finally:
+            e.close()
+    except (urllib.error.URLError, socket.timeout, OSError):
+        return "unreachable"
+    try:
+        token = _token(json.loads(body)) if 200 <= status < 300 else None
+    except ValueError:
+        token = None
+    if "field" not in state:
+        return "token" if token else f"refused:{status}"
+    if not token:
+        return "unreadable"
+    st, me, _ = _request(opener, target, {"path": state["me"], "params": {}, "body": None, "method": "GET"}, token, timeout)
+    try:
+        found, value = _find(json.loads(me), state["field"]) if st and 200 <= st < 300 else (False, None)
+    except ValueError:
+        found, value = False, None
+    if not found:
+        return "unreadable"
+    return _privilege(value)
+
+
+ADMIN_WORD = re.compile(r"(?i)^(?:super_?)?admin(?:istrator)?$|^superuser$|^owner$|^root$|^staff$")
+NO_PRIVILEGE = re.compile(r"(?i)^(?:false|0|no|none|user|member|viewer|guest|basic|standard|customer)?$")
+
+
+def _privilege(value) -> str:
+    """Only values known to mean "no privilege" are not granted; anything unrecognised is unreadable, never safe."""
+    if isinstance(value, bool):
+        return "granted" if value else "not-granted"
+    if value is None:
+        return "not-granted"
+    if isinstance(value, int):
+        return "granted" if value == 1 else "not-granted" if value == 0 else "unreadable"
+    if isinstance(value, str):
+        v = value.strip()
+        if v.lower() in ("true", "1", "yes") or ADMIN_WORD.match(v):
+            return "granted"
+        return "not-granted" if NO_PRIVILEGE.match(v) else "unreadable"
+    if isinstance(value, list):
+        if any(isinstance(x, str) and ADMIN_WORD.match(x.strip()) for x in value):
+            return "granted"
+        return "not-granted" if all(isinstance(x, str) and NO_PRIVILEGE.match(x.strip()) for x in value) else "unreadable"
+    return "unreadable"
+
+
 def _probe(opener, state: dict | None, timeout: float, target: str = "", tokens: dict | None = None) -> str | None:
     """Digest of the test-database record the check may change (status + body), or None without a probe."""
     if not state:
         return None
+    if "login" in state:
+        return _login_probe(opener, state, timeout, target)
     if "path" in state:  # read back through the application, as the given role (already resolved)
         token = (tokens or {}).get(state["as"])
         status, body, _ = _request(opener, target, {"path": state["path"], "params": state["params"], "body": None, "method": "GET"}, token, timeout)
@@ -132,25 +209,27 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
     stopped = lambda: bool(stop_file) and os.path.exists(stop_file)
     tokens = {r: (env.get(s["token_env"]) if s else None) for r, s in plan["roles"].items()}
     missing = sorted(r for r, s in plan["roles"].items() if s and not tokens[r])
-    results = []
-    for planned in plan["checks"]:
+    isolated = bool(attestation and attestation.get("ok"))
+
+    def one(planned: dict) -> dict:
         roles = {}
         params = _resolve(planned["params"], refs or {})
         state = planned.get("state")
-        sparams = _resolve(state["params"], refs or {}) if state and "path" in state else {}
+        sparams = _resolve(state["params"], refs or {}) if state and "path" in state else \
+            _resolve(state["fields"], refs or {}, r"[A-Za-z0-9_.:@+-]{1,200}") if state and "login" in state else {}
         if params is None or sparams is None:
             # the synthetic record this check needs could not be created in this run: recorded, never skipped silently
-            results.append({"id": planned["id"], "kind": planned["kind"], "method": planned["method"], "path": planned["path"],
+            return ({"id": planned["id"], "kind": planned["kind"], "method": planned["method"], "path": planned["path"],
                             "source": planned["source"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {},
                             "note": "the synthetic record for this check could not be prepared"})
-            continue
         body = _resolve_body(planned.get("body"), refs or {})
         if body is False:
-            results.append({"id": planned["id"], "kind": planned["kind"], "method": planned["method"], "path": planned["path"],
+            return ({"id": planned["id"], "kind": planned["kind"], "method": planned["method"], "path": planned["path"],
                             "source": planned["source"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {},
                             "note": "the synthetic values for this request could not be prepared"})
-            continue
-        check = {**planned, "body": body, "params": params, "state": {**state, "params": sparams} if state and "path" in state else state}
+        check = {**planned, "body": body, "params": params,
+                 "state": {**state, "params": sparams} if state and "path" in state else {**state, "fields": sparams} if state and "login" in state else state}
+        privilege = planned["allow_proof"] == "privilege"
         # reads: the allowed baseline first (it proves the synthetic record is there and reachable);
         # changes (delete, update): the refused roles first, so the owner's own change cannot hide them
         reads = check["method"] in ("GET", "HEAD")
@@ -161,24 +240,49 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
             if role in missing:
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
-            before = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
+            # a privilege check's account does not exist before the request: only the state after it is read
+            before = None if privilege else _probe(opener, check.get("state"), timeout, plan["target"], tokens)
             status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
             after = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
-            probe_failed = before is not None and "unreachable" in (before, after)
-            changed = None if before is None or probe_failed else before != after
+            if privilege:
+                probe_failed = after in ("unreadable", "unreachable")
+                changed = None if probe_failed else after == "granted"
+            elif check.get("state") and "login" in check["state"]:
+                # a takeover is only the new password starting to log in; a rate limit, lock-out or error observes nothing
+                bad = lambda x: x is None or x == "unreachable" or x in ("refused:423", "refused:429") or x.startswith("refused:5")
+                probe_failed = bad(before) or bad(after)
+                changed = None if probe_failed else (after == "token" and before != "token")
+            else:
+                probe_failed = before is not None and "unreachable" in (before, after)
+                changed = None if before is None or probe_failed else before != after
             seen = bool(check["marker"]) and check["marker"].encode() in body
-            roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "state_changed": changed, "bytes": len(body),
+            secret = bool(check.get("secret")) and expect == "deny" and check["secret"].encode() in body
+            roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed, "bytes": len(body),
                            "body_sha256": hashlib.sha256(body).hexdigest(), "seconds": round(seconds, 3),
                            # a change whose effect on the test database could not be read proves nothing either way
-                           "verdict": (assertions.BASELINE_FAILED if expect == "allow" else assertions.INCONCLUSIVE) if probe_failed and not seen
-                           else assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed)}
+                           "verdict": (assertions.BASELINE_FAILED if expect == "allow" else assertions.INCONCLUSIVE) if probe_failed and not (seen or secret)
+                           else assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed, secret,
+                                                        check.get("exposure"), check.get("declared_auth", False))}
         verdict = assertions.check_verdict({r: v["verdict"] for r, v in roles.items()})
-        isolated = bool(attestation and attestation.get("ok"))
         # a defence can only be confirmed in an environment confirmed as isolated
         if verdict == assertions.CHECK_DEFENDED and not isolated:
             verdict = assertions.CHECK_UNVERIFIED
-        results.append({"id": check["id"], "kind": check["kind"], "method": check["method"], "path": check["path"], "source": check["source"],
+        return ({"id": check["id"], "kind": check["kind"], "method": check["method"], "path": check["path"], "source": check["source"],
                         "verdict": verdict, "roles": roles})
+
+    # reads that change nothing are independent of each other: run them side by side; every changing check runs
+    # afterwards, one at a time, in the plan order (a change must never race another check)
+    checks = plan["checks"]
+    parallel = [i for i, c in enumerate(checks) if not c.get("disposable") and c["method"] in ("GET", "HEAD") and not c.get("state")]
+    done: dict[int, dict] = {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i, r in zip(parallel, pool.map(lambda i: one(checks[i]), parallel)):
+            done[i] = r
+    for i, c in enumerate(checks):
+        if i not in done:
+            done[i] = one(c)
+    results = [done[i] for i in range(len(checks))]
     summary = {}
     for r in results:
         summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1

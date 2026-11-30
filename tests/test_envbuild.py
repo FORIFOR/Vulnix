@@ -5,6 +5,7 @@ import os
 import shlex
 import tempfile
 import unittest
+from unittest import mock
 
 from aegis.local_validation import autoplan, envbuild
 from aegis.local_validation.control import DOCKER_VM, vm_command
@@ -36,6 +37,23 @@ class Detect(unittest.TestCase):
         self.assertEqual(admin["password"], env["FIRST_SUPERUSER_PASSWORD"])
         self.assertNotIn("real-looking", str(env))
 
+    def test_firebase_project_started_by_its_dockerfile(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "requirements.txt", "fastapi\nfirebase-admin\n")
+            write(d, "main_old.py", "from fastapi import FastAPI\napp = FastAPI()\n")  # an old copy at the top: not the entry
+            write(d, "app/main.py", "from fastapi import FastAPI\nimport firebase_admin\nimport os\napp = FastAPI()\n"
+                  "S = os.getenv('WATCH_TOKEN_SECRET')\nA = os.environ.get('ADMIN_UIDS', '')\nK = os.environ['STRIPE_SECRET_KEY']\n")
+            write(d, "Dockerfile", "FROM python\nCMD exec uvicorn app.main:app --host 0.0.0.0\n")
+            write(d, "firestore.rules", "rules_version = '2';\n")
+            p = envbuild.detect(d)
+        self.assertEqual((p["entry"], p["database"], p["rules"]), ("app.main:app", "firebase", "firestore.rules"))
+        self.assertEqual(p["env_names"], ["ADMIN_UIDS", "STRIPE_SECRET_KEY", "WATCH_TOKEN_SECRET"])
+        env = envbuild.emulator_settings(p["env_names"])
+        self.assertEqual(env["ADMIN_UIDS"], envbuild.FIREBASE_ADMIN_UID)
+        self.assertTrue(env["GOOGLE_CLOUD_PROJECT"].startswith("demo-"))  # never a real project
+        self.assertEqual(env["FIRESTORE_EMULATOR_HOST"], "127.0.0.1:8080")
+        self.assertEqual(set(envbuild.signing_secrets(p["env_names"])), {"WATCH_TOKEN_SECRET"})  # *_SECRET_KEY of a vendor stays unset
+
     def test_flask_entry_and_unsupported_project(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, "requirements.txt", "flask\n")
@@ -66,8 +84,16 @@ class Untrusted(unittest.TestCase):
 
 class Reach(unittest.TestCase):
     def test_container_on_another_machine_is_reached_with_quoted_arguments(self):
-        cmd = vm_command("docker/saiteku/100.122.21.99/vx-app", "echo $HOME; rm -rf /tmp/x")
-        self.assertEqual(cmd[:5], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        import json as _json
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        reg = os.path.join(d, "hosts.json")  # a test registry, never the operator's own
+        with open(reg, "w") as f:
+            _json.dump({"hosts": [{"user": "ops", "host": "10.0.0.2", "host_key": "ssh-ed25519 " + "A" * 68}]}, f)
+        os.chmod(reg, 0o600)
+        with mock.patch.dict(os.environ, {"VULNIX_MANAGED_HOSTS": reg}):
+            cmd = vm_command("docker/ops/10.0.0.2/vx-app", "echo $HOME; rm -rf /tmp/x")
+        self.assertEqual(cmd[:5], ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes"])
         self.assertEqual(shlex.split(cmd[-1]), ["docker", "exec", "-i", "vx-app", "bash", "-lc", "echo $HOME; rm -rf /tmp/x"])
         self.assertEqual(vm_command("vulnix-env", "true")[:3], ["limactl", "shell", "vulnix-env"])
 
@@ -92,3 +118,69 @@ class SignUp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ManagedHosts(unittest.TestCase):
+    """Code goes only to machines the operator registered, over SSH with the host key pinned (never learned)."""
+
+    KEY = "ssh-ed25519 " + "A" * 68
+
+    def _registry(self, hosts, mode=0o600):
+        import json as _json
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        path = os.path.join(d, "managed-hosts.json")
+        with open(path, "w") as f:
+            _json.dump({"hosts": hosts}, f)
+        os.chmod(path, mode)
+        patcher = mock.patch.dict(os.environ, {"VULNIX_MANAGED_HOSTS": path})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return path
+
+    def test_unregistered_or_unpinned_hosts_are_refused(self):
+        from aegis.local_validation.control import vm_command
+        self._registry([{"user": "ops", "host": "10.0.0.2", "host_key": self.KEY}, {"user": "ops", "host": "10.0.0.3"}])
+        for vm in ("docker/ops/10.0.0.9/vx-a", "docker/root/10.0.0.2/vx-a", "docker/ops/10.0.0.3/vx-a"):
+            with self.assertRaises(ValueError):
+                vm_command(vm, "true")
+
+    def test_registered_host_uses_the_pinned_key_only(self):
+        from aegis.local_validation.control import vm_command
+        path = self._registry([{"user": "ops", "host": "10.0.0.2", "host_key": self.KEY}])
+        cmd = vm_command("docker/ops/10.0.0.2/vx-a", "true")
+        self.assertIn("StrictHostKeyChecking=yes", cmd)
+        self.assertIn("PasswordAuthentication=no", cmd)
+        self.assertIn(f"UserKnownHostsFile={path}.10.0.0.2.known_hosts", cmd)
+        self.assertEqual(cmd[1:3], ["-F", "/dev/null"])  # the operator's ssh config cannot redirect the connection
+        self.assertEqual(open(path + ".10.0.0.2.known_hosts").read(), f"10.0.0.2 {self.KEY}\n")
+        self.assertEqual(os.stat(path + ".10.0.0.2.known_hosts").st_mode & 0o777, 0o600)
+
+    def test_a_registry_others_can_read_is_refused(self):
+        from aegis.local_validation.control import vm_command
+        self._registry([{"user": "ops", "host": "10.0.0.2", "host_key": self.KEY}], mode=0o644)
+        with self.assertRaises(ValueError):
+            vm_command("docker/ops/10.0.0.2/vx-a", "true")
+
+
+class StorageStub(unittest.TestCase):
+    """The Cloud Storage stand-in answers at once and keeps nothing."""
+
+    def test_answers_without_storing(self):
+        import json as _json
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from aegis.local_validation.stub_storage import Stub
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        u = f"http://127.0.0.1:{srv.server_address[1]}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener.open(urllib.request.Request(u + "/upload/storage/v1/b/b/o?name=a", data=b"x", method="POST")).read()
+        self.assertEqual(_json.load(opener.open(u + "/storage/v1/b/b/o"))["items"], [])  # nothing was kept
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            opener.open(urllib.request.Request(u + "/storage/v1/b/b/o/a", method="DELETE"))
+        self.assertEqual(e.exception.code, 404)
+        e.exception.close()

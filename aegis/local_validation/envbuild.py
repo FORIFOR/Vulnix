@@ -30,7 +30,7 @@ import tomllib
 import warnings
 from pathlib import Path
 
-from .control import DOCKER_VM, vm_command
+from .control import DOCKER_VM, ssh_command, vm_command
 
 SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "env", "__pycache__", "dist", "build", ".mypy_cache", ".pytest_cache", "tests", "test"}
 SECRET_GLOBS = (".env*", "*.key", "*.pem", "*credential*", "*api-key*")
@@ -105,7 +105,16 @@ def detect(source: str) -> dict:
                 found.append(("flask", f, m.group(1)))
     if not found:
         raise BuildError("対応するフレームワーク（FastAPI・Flask）の起動箇所が見つかりません")
-    kind, entry, var = sorted(found, key=lambda x: (x[0] != "fastapi", len(x[1].parts)))[0]
+    # the entry the project itself starts (Dockerfile, Procfile, ...: "uvicorn app.main:app"), else the shallowest one
+    # that is not an old copy or a debug script
+    launch = " ".join(p.read_text(errors="replace")[:20000] for pat in ("Dockerfile*", "Procfile", "*.toml", "*.yaml", "*.yml", "Makefile")
+                      for p in top.glob(pat) if p.is_file())
+    named = set(re.findall(r"(?:uvicorn|gunicorn|hypercorn|flask\s+--app|FLASK_APP=)\S*\s+(?:[^\s:]+\s+)*?([\w.]+:\w+)", launch))
+
+    def rank(x):
+        mod = f"{_module(x[1], _project_root(x[1], top))}:{x[2]}"
+        return (mod not in named, x[0] != "fastapi", bool(re.search(r"old|legacy|backup|debug|test|example", x[1].name, re.I)), len(x[1].parts))
+    kind, entry, var = sorted(found, key=rank)[0]
     root = _project_root(entry, top)
     deps, requires = [], None
     if (root / "pyproject.toml").exists():
@@ -116,6 +125,8 @@ def detect(source: str) -> dict:
         raise BuildError("依存関係の定義（requirements.txt・pyproject.toml）が見つかりません")
     code = "\n".join(p.read_text(errors="replace") for p in _py_files(root))
     db = "postgres" if re.search(r"PostgresDsn|postgresql|psycopg", code) else "sqlite" if re.search(r"sqlite", code, re.I) else "none"
+    if re.search(r"^\s*(?:import firebase_admin|from firebase_admin\b|from google\.cloud import firestore|import google\.cloud\.firestore)", code, re.M):
+        db = "firebase"  # Firestore and Firebase Auth: their official local emulators, never the real project
     if re.search(r"\bpymongo\b|\bmotor\b|MongoClient", code):
         db = "unsupported:mongodb"
     minor = None
@@ -125,8 +136,35 @@ def detect(source: str) -> dict:
     frontend = sorted(str(p.parent.relative_to(top)) for p in top.rglob("package.json") if "node_modules" not in p.parts)[:5]
     return {"framework": kind, "root": str(root.relative_to(top)) if root != top else "", "entry": f"{_module(entry, root)}:{var}",
             "requirements": requirements, "dependencies": deps, "python_minor": minor, "database": db,
-            "settings": _settings(root), "alembic": (root / "alembic.ini").exists(), "prestart": (root / "scripts" / "prestart.sh").exists(),
+            "settings": _settings(root), "env_names": sorted(set(re.findall(r"os\.(?:environ\.get|getenv)\(\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]", code))
+                                                             | set(re.findall(r"os\.environ\[\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]\s*\]", code))),
+            "rules": next((str(p.relative_to(root)) for p in (root / "firestore.rules", top / "firestore.rules") if p.exists() and root in (p.parent, *p.parents)), None),
+            "alembic": (root / "alembic.ini").exists(), "prestart": (root / "scripts" / "prestart.sh").exists(),
             "frontend": frontend}
+
+
+FIREBASE_PROJECT = "demo-vulnix"  # demo-*: the emulators never reach a real project under this id
+FIREBASE_ADMIN_UID = "vulnix-admin"
+STORAGE_STUB_PORT = 9023  # stub_storage: answers at once, holds nothing
+
+
+def emulator_settings(env_names: list[str]) -> dict:
+    """Settings for an app on Firestore / Firebase Auth: the official emulators on loopback, a demo project, the
+    synthetic administrator, synthetic signing secrets. Values for external services stay unset (outbound is blocked)."""
+    env = {"FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080", "FIREBASE_AUTH_EMULATOR_HOST": "127.0.0.1:9099",
+           "GOOGLE_CLOUD_PROJECT": FIREBASE_PROJECT, "GCLOUD_PROJECT": FIREBASE_PROJECT, "GCP_PROJECT": FIREBASE_PROJECT,
+           "FIREBASE_PROJECT_ID": FIREBASE_PROJECT, "STORAGE_EMULATOR_HOST": f"http://127.0.0.1:{STORAGE_STUB_PORT}"}
+    for n in env_names:
+        if re.fullmatch(r"ADMIN_(UIDS?|USER_IDS?)", n):
+            env[n] = FIREBASE_ADMIN_UID
+        elif re.fullmatch(r"ADMIN_EMAILS?", n):
+            env[n] = f"{FIREBASE_ADMIN_UID}@example.com"
+    return env
+
+
+def signing_secrets(env_names: list[str]) -> dict:
+    """Synthetic values for the app's own signing secrets and salts (HMAC of share links, state tokens)."""
+    return {n: secrets.token_hex(24) for n in env_names if re.search(r"_(SECRET|SALT)$", n)}
 
 
 def synthetic_settings(fields: list[dict], db: str, db_url: str) -> tuple[dict, dict | None]:
@@ -210,13 +248,14 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
         # a container on the operator's other machine: created from the official Python image, on the default
         # network only while dependencies are fetched (it is detached from every network before the app starts)
         user, host, name = docker.groups()
-        remote = ["ssh", "-o", "BatchMode=yes", f"{user}@{host}"]
+        remote = ssh_command(user, host)  # a registered managed machine only, its host key pinned
 
         def rdocker(*args, **kw):  # every argument quoted for the remote shell
             return subprocess.run([*remote, shlex.join(["docker", *args])], capture_output=True, text=True, **kw)
         names = rdocker("ps", "-a", "--format", "{{.Names}}", timeout=60).stdout.split()
         if name not in names:
-            image = f"python:3.{prof['python_minor'] or 12}-slim-bookworm"
+            # Firebase emulators need Java 21 and Node 20+: Debian 13 ships both
+            image = f"python:3.{prof['python_minor'] or 12}-slim-{'trixie' if prof['database'] == 'firebase' else 'bookworm'}"
             if rdocker("run", "-d", "--name", name, "--label", "vulnix.env=1", "--memory", "4g", "--cpus", "4", image, "sleep", "infinity",
                        timeout=900).returncode != 0:
                 raise BuildError("the container could not be created")
@@ -245,15 +284,20 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
                "for i in $(seq 1 20); do pgrep -f \"$HOME/slots/\" >/dev/null || break; sleep 0.5; done; "
                "pkill -KILL -f \"$HOME/slots/\"; sleep 0.5; pgrep -f \"$HOME/slots/\" >/dev/null && exit 1; rm -f ~/slots/*/dyn/app.pid; "
                "sudo nft delete table inet vulnix_egress 2>/dev/null; true")
+    if prof["database"] == "firebase" and not docker:
+        raise BuildError("Firebase を使うアプリは Ubuntu 上のコンテナで構築します（エミュレーターに Java 21 と Node 20 が必要）")
     pkgs = ("build-essential curl libpq-dev procps" if docker else "python3-venv python3-dev build-essential nftables curl libpq-dev") + \
-        (" postgresql" if prof["database"] == "postgres" else "")
+        (" postgresql" if prof["database"] == "postgres" else "") + \
+        (" openjdk-21-jre-headless nodejs npm openssl" if prof["database"] == "firebase" else "")
     sudo = "" if docker else "sudo "
     sh(vm, f"export DEBIAN_FRONTEND=noninteractive; {sudo}apt-get update -q >/dev/null && {sudo}apt-get install -y -q {pkgs} >/dev/null")
     timings["packages_s"] = time.time() - t0
     base = f"~/slots/{slot}"
     # a fresh copy of the code: its database and set-up start over too
     sh(vm, f"rm -rf {base}/app {base}/dyn/initialized {base}/dyn/running-source && mkdir -p {base}/app {base}/dyn ~/vx/aegis")
-    push_tar(vm, Path(source).expanduser(), f"{base}/app", (*SECRET_GLOBS, ".git", "node_modules", "venv", ".venv", "__pycache__"))
+    # code only: no secrets, no data folders, no logs (they may hold real users' data)
+    push_tar(vm, Path(source).expanduser(), f"{base}/app", (*SECRET_GLOBS, ".git", "node_modules", "venv", ".venv", "__pycache__",
+                                                            "data", "data-*", "data_*", "*.log", "logs", "logs_*.txt"))
     push_tar(vm, HERE.parent, "~/vx/aegis", ("__pycache__", "*.pyc", "data*"))
     root = f"{base}/app/{prof['root']}".rstrip("/")
     minor = prof["python_minor"]
@@ -278,6 +322,12 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
     if wanted:
         sh(vm, f"{pip} " + " ".join(shlex.quote(x) for x in wanted))
     sh(vm, f"{pip} {'uvicorn' if prof['framework'] == 'fastapi' else 'werkzeug'}")
+    if prof["database"] == "firebase":
+        # the official emulators (Firestore, Auth) from npm; the Firestore emulator's own download happens now, too
+        sh(vm, "mkdir -p ~/fb && cd ~/fb && ([ -f package.json ] || npm init -y >/dev/null) && "
+               "npm install -q --no-fund --no-audit firebase-tools@14.27.0 >/dev/null 2>&1 && "
+               "CI=1 NO_UPDATE_NOTIFIER=1 ~/fb/node_modules/.bin/firebase setup:emulators:firestore >/dev/null 2>&1; "
+               "ls ~/.cache/firebase/emulators/ | grep -q cloud-firestore-emulator")
     timings["dependencies_s"] = time.time() - t0
     # --- synthetic configuration (written before the network is closed; values are synthetic) -------------------
     # synthetic secrets stay the same across rebuilds of this slot: the test database keeps the accounts made with them
@@ -289,6 +339,10 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
     db_url = (f"postgresql+psycopg://vulnix:{db_pw}@127.0.0.1:5432/vx_{slot.replace('-', '_')}" if prof["database"] == "postgres"
               else f"sqlite:///{root.replace('~/', '~/')}/vulnix-synthetic.db")
     env, admin = synthetic_settings(prof["settings"], prof["database"], db_url)
+    env.update(signing_secrets(prof.get("env_names", [])))
+    if prof["database"] == "firebase":
+        env.update(emulator_settings(prof.get("env_names", [])))
+        env["GOOGLE_APPLICATION_CREDENTIALS"] = f"{base}/dyn/synthetic-sa.json"
     for k, v in (previous.get("env") or {}).items():
         if k in env and k not in overrides and not re.search(r"(DATABASE|DB)_(URL|URI|DSN)$", k.upper()):
             env[k] = v
@@ -300,7 +354,8 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
     env.update(overrides)
     app = {"framework": prof["framework"], "cwd": root, "entry": prof["entry"], "port": port, "venv": venv, "env": env,
            "database": prof["database"], "db_password": db_pw if prof["database"] == "postgres" else None, "db_name": f"vx_{slot.replace('-', '_')}",
-           "alembic": prof["alembic"], "prestart": prof["prestart"], "source_prefix": prefix + (prof["root"] + "/" if prof["root"] else "")}
+           "alembic": prof["alembic"], "prestart": prof["prestart"], "source_prefix": prefix + (prof["root"] + "/" if prof["root"] else ""),
+           **({"firebase": {"project": FIREBASE_PROJECT, "admin_uid": FIREBASE_ADMIN_UID, "rules": prof.get("rules")}} if prof["database"] == "firebase" else {})}
     write_remote(vm, f"{base}/dyn/app.json", json.dumps(app))
     if admin:
         write_remote(vm, f"{base}/dyn/admin.json", json.dumps(admin))
