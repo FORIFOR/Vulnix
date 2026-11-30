@@ -157,8 +157,12 @@ CODE_EXT = (".py", ".html", ".htm", ".jinja", ".jinja2", ".j2", ".json", ".yaml"
 EXCLUDED = re.compile(r"^(?:\.env.*|.*\.key|.*\.pem|.*credential.*|.*api-key.*)$", re.I)
 
 
+DATA_DIR = re.compile(r"^data(?:[-_.].*)?$", re.I)
+
+
 def included(parts: tuple[str, ...]) -> bool:
-    if any(p == "__pycache__" or p.startswith(".") or p.lower().startswith("data") for p in parts):
+    # "data", "data-*", "data_*" folders hold data (and Vulnix's own secrets), not code; "database/" packages are code
+    if any(p == "__pycache__" or p.startswith(".") or DATA_DIR.match(p) for p in parts[:-1]) or parts[-1].startswith("."):
         return False
     name = parts[-1]
     return name.lower().endswith(CODE_EXT) and not EXCLUDED.match(name)

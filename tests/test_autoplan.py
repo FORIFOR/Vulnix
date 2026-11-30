@@ -20,6 +20,11 @@ SPEC = {
         "/api/login": {"post": {"requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {
             "type": "object", "properties": {"username": {"type": "string"}, "password": {"type": "string"}}, "required": ["username", "password"]}}}}}},
         "/api/me": {"get": {"security": [{"bearer": []}]}},
+        "/api/users/me": {"get": {}},
+        "/api/users/{user_id}": {"get": {}},
+        "/api/users/{user_id}/profile": {"put": {"requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"email": {"type": "string", "format": "email"}}, "required": ["email"]}}}}}},
+        "/api/members": {"get": {}},
         "/api/health": {"get": {}},
         "/api/admin/stats": {"get": {}},
         "/api/notes": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Note"}}}}}},
@@ -76,6 +81,13 @@ class App(BaseHTTPRequestHandler):
             return self._send(200, SPEC)
         if p == "/api/me":
             return self._send(200, {"user": who}) if who else self._send(401, {})
+        if p == "/api/users/me":
+            return self._send(200, {"id": App.users[who].replace("tok", "u"), "email": who}) if who else self._send(401, {})
+        if p.startswith("/api/users/"):  # BUG: any signed-in account reads any account
+            u = next((e for e, t in App.users.items() if t.replace("tok", "u") == p.split("/")[3]), None)
+            return self._send(200, {"id": p.split("/")[3], "email": u}) if who and u else self._send(404 if who else 401, {})
+        if p == "/api/members":  # each account sees only itself
+            return self._send(200, [{"email": who}]) if who else self._send(401, {})
         if p in ("/api/health", "/api/admin/stats"):
             return self._send(200, {"ok": True})
         if p.startswith("/api/notes/"):
@@ -115,6 +127,16 @@ class App(BaseHTTPRequestHandler):
         if who != note["owner"]:
             self._send(403, {}); return None
         return nid
+
+    def do_PUT(self):  # profile change: owner only, the e-mail is replaced (users are keyed by e-mail here)
+        uid, who = self.path.split("/")[3], self._who()
+        if not who:
+            return self._send(401, {})
+        if App.users[who].replace("tok", "u") != uid:
+            return self._send(403, {})
+        b = self._body()
+        App.users[b["email"]] = App.users.pop(who)
+        self._send(200, {})
 
     def do_PATCH(self):
         nid = self._owned()
@@ -158,10 +180,10 @@ class AutoPlan(unittest.TestCase):
         self.assertEqual(validate(p1), p1)
 
     def test_end_to_end_accounts_records_and_verdicts(self):
-        tokens, notes = autoplan.app_accounts(SPEC, self.target)
+        tokens, idents, notes = autoplan.app_accounts(SPEC, self.target, "abc123")
         self.assertEqual(set(tokens), {"subject", "other_org"}, notes)
         plan = autoplan.build_plan(SPEC, self.target, set(tokens))
-        seeded = autoplan.seed(SPEC, self.target, tokens, plan)
+        seeded = autoplan.seed(SPEC, self.target, tokens, plan, "abc123", idents)
         self.assertEqual(seeded["failures"], [])
         env = {autoplan.ROLE_ENV[r]: t for r, t in tokens.items()}
         report = run(plan, env, attestation={"ok": True}, refs=seeded["refs"])
@@ -173,6 +195,8 @@ class AutoPlan(unittest.TestCase):
         self.assertEqual(v["auth.api.me"], assertions.CHECK_DEFENDED)
         # another account deleted the record; the owner's own delete then fails: still a breach, not "unverified"
         self.assertEqual(v["api.docs.delete"], assertions.CHECK_EXPLOITED)
+        self.assertEqual(v["account.read.api.users.user_id"], assertions.CHECK_EXPLOITED)
+        self.assertEqual(v["account.list.api.members"], assertions.CHECK_DEFENDED)
         # a read-back whose timestamp changes on every read is not mistaken for a change
         self.assertEqual(v["api.docs.read"], assertions.CHECK_DEFENDED)
 

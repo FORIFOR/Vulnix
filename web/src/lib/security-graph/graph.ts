@@ -220,7 +220,7 @@ export async function sourceManifest(files: { path: string; bytes: () => Promise
     if (!f.path.startsWith(prefix)) return false;
     const parts = f.path.slice(prefix.length).split("/");
     const name = parts[parts.length - 1];
-    return CODE.test(name) && !EXCLUDED.test(name) && !parts.some((p) => p === "__pycache__" || p.startsWith(".") || p.toLowerCase().startsWith("data"));
+    return CODE.test(name) && !EXCLUDED.test(name) && !parts.slice(0, -1).some((p) => p === "__pycache__" || p.startsWith(".") || /^data(?:[-_.].*)?$/i.test(p)) && !name.startsWith(".");
   });
   picked.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const lines: string[] = [];

@@ -1,0 +1,285 @@
+"""Build an isolated verification environment for an application folder, without app-specific scripts.
+
+1. Detect (static, nothing is run): framework and entry point (FastAPI, Flask/connexion), dependencies
+   (requirements.txt or pyproject.toml), Python version, database (PostgreSQL or SQLite), the settings the app
+   requires (pydantic BaseSettings fields without a default) and its migrations (alembic / scripts/prestart.sh).
+2. Fetch (network allowed): a disposable Lima VM with no host folders and no port forwarding; system packages,
+   the interpreter and the dependencies from their official sources; the code copied in without secrets.
+3. Isolate and prepare (outbound blocked first): `vmprep prepare` inside the VM starts the database and the app with
+   synthetic settings and generates the plan, test accounts and synthetic records (autoplan).
+4. Register the environment for the screen (operator registry, 0600).
+
+Usage:
+    python3 -m aegis.local_validation.envbuild --source ~/code/app --prefix app/ --vm vulnix-env-app --slot app \
+        --registry runtime-envs.json --id app --title "app (isolated)" [--set NAME=VALUE ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import tomllib
+import warnings
+from pathlib import Path
+
+SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "env", "__pycache__", "dist", "build", ".mypy_cache", ".pytest_cache", "tests", "test"}
+SECRET_GLOBS = (".env*", "*.key", "*.pem", "*credential*", "*api-key*")
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+HERE = Path(__file__).resolve().parent
+
+
+class BuildError(RuntimeError):
+    pass
+
+
+# --- detection -------------------------------------------------------------------------------------------------------
+
+def _py_files(root: Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for f in filenames:
+            if f.endswith(".py"):
+                yield Path(dirpath) / f
+
+
+def _project_root(entry: Path, top: Path) -> Path:
+    d = entry.parent
+    while True:
+        if any((d / n).exists() for n in ("pyproject.toml", "requirements.txt", "setup.py")):
+            return d
+        if d == top or top not in d.parents:
+            return top
+        d = d.parent
+
+
+def _module(path: Path, root: Path) -> str:
+    rel = path.relative_to(root).with_suffix("")
+    return ".".join(rel.parts)
+
+
+def _settings(root: Path) -> list[dict]:
+    """Fields of pydantic BaseSettings classes that have no default: the app refuses to start without them."""
+    out = []
+    for f in _py_files(root):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tree = ast.parse(f.read_text(errors="replace"))
+        except SyntaxError:
+            continue
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            if not any("BaseSettings" in ast.unparse(b) for b in cls.bases):
+                continue
+            for st in cls.body:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is None:
+                    out.append({"name": st.target.id, "type": ast.unparse(st.annotation)})
+    return out
+
+
+def detect(source: str) -> dict:
+    top = Path(source).expanduser().resolve()
+    found = []
+    for f in _py_files(top):
+        text = f.read_text(errors="replace")
+        for m in re.finditer(r"^(\w+)\s*(?::\s*\w+\s*)?=\s*FastAPI\(", text, re.M):
+            found.append(("fastapi", f, m.group(1)))
+        if re.search(r"""if\s+__name__\s*==\s*['"]__main__['"]""", text) and re.search(r"\b(flask|connexion)\b", text + "".join(
+                p.read_text(errors="replace")[:4000] for p in f.parent.glob("*.py"))):
+            m = re.search(r"^\s*(\w+)\.run\(", text, re.M)
+            if m:
+                found.append(("flask", f, m.group(1)))
+    if not found:
+        raise BuildError("対応するフレームワーク（FastAPI・Flask）の起動箇所が見つかりません")
+    kind, entry, var = sorted(found, key=lambda x: (x[0] != "fastapi", len(x[1].parts)))[0]
+    root = _project_root(entry, top)
+    deps, requires = [], None
+    if (root / "pyproject.toml").exists():
+        meta = tomllib.loads((root / "pyproject.toml").read_text()).get("project", {})
+        deps, requires = list(meta.get("dependencies", [])), meta.get("requires-python")
+    requirements = (root / "requirements.txt").exists()
+    if not deps and not requirements:
+        raise BuildError("依存関係の定義（requirements.txt・pyproject.toml）が見つかりません")
+    code = "\n".join(p.read_text(errors="replace") for p in _py_files(root))
+    db = "postgres" if re.search(r"PostgresDsn|postgresql|psycopg", code) else "sqlite" if re.search(r"sqlite", code, re.I) else "none"
+    if re.search(r"\bpymongo\b|\bmotor\b|MongoClient", code):
+        db = "unsupported:mongodb"
+    minor = None
+    if requires:
+        m = re.search(r">=\s*3\.(\d+)", requires)
+        minor = int(m.group(1)) if m else None
+    frontend = sorted(str(p.parent.relative_to(top)) for p in top.rglob("package.json") if "node_modules" not in p.parts)[:5]
+    return {"framework": kind, "root": str(root.relative_to(top)) if root != top else "", "entry": f"{_module(entry, root)}:{var}",
+            "requirements": requirements, "dependencies": deps, "python_minor": minor, "database": db,
+            "settings": _settings(root), "alembic": (root / "alembic.ini").exists(), "prestart": (root / "scripts" / "prestart.sh").exists(),
+            "frontend": frontend}
+
+
+def synthetic_settings(fields: list[dict], db: str, db_url: str) -> tuple[dict, dict | None]:
+    """Synthetic values for the required settings, and the administrator account they define (if any)."""
+    env, admin = {}, {}
+    for f in fields:
+        n, t = f["name"], f["type"]
+        up = n.upper()
+        if "Dsn" in t or re.search(r"(DATABASE|DB)_(URL|URI|DSN)$", up):
+            v = db_url
+        elif "PASSWORD" in up or "SECRET" in up or up.endswith("KEY") or "TOKEN" in up:
+            v = secrets.token_hex(16)
+            if re.search(r"ADMIN|SUPERUSER|ROOT", up):
+                admin["password"] = v
+        elif "EmailStr" in t or "EMAIL" in up or re.search(r"(ADMIN|SUPERUSER)(_USER(NAME)?)?$", up):
+            v = "vulnix-admin@example.test" if re.search(r"ADMIN|SUPERUSER", up) else "vulnix@example.test"
+            if re.search(r"ADMIN|SUPERUSER", up):
+                admin["username"] = v
+        elif t in ("int",):
+            v = "1"
+        elif t in ("bool",):
+            v = "false"
+        elif "Url" in t:
+            v = "http://127.0.0.1:9"
+        else:
+            v = "vulnix-synthetic"
+        env[n] = v
+    return env, (admin if {"username", "password"} <= set(admin) else None)
+
+
+# --- the VM ----------------------------------------------------------------------------------------------------------
+
+def sh(vm: str, script: str, timeout: float = 1800) -> str:
+    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-lc", script], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        raise BuildError(f"VM command failed ({p.returncode}): {(p.stderr or p.stdout)[-800:]}")
+    return p.stdout
+
+
+def push_tar(vm: str, local_dir: Path, remote_dir: str, excludes: tuple[str, ...]) -> None:
+    ex = []
+    for e in excludes:
+        ex += ["--exclude", e]
+    tar = subprocess.Popen(["tar", "--no-xattrs", *ex, "-czf", "-", "-C", str(local_dir), "."], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-c", f"mkdir -p {remote_dir} && tar -xzf - -C {remote_dir} 2>/dev/null"],
+                       stdin=tar.stdout, capture_output=True, timeout=600)
+    tar.wait()
+    if p.returncode != 0:
+        raise BuildError("copying into the VM failed")
+
+
+def write_remote(vm: str, path: str, text: str) -> None:
+    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-c", f"umask 077 && mkdir -p $(dirname {path}) && cat > {path}"],
+                       input=text, capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise BuildError("writing into the VM failed")
+
+
+def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: str, log=print) -> dict:
+    if not SAFE_NAME.match(vm) or not SAFE_NAME.match(slot):
+        raise BuildError("unsafe VM or slot name")
+    t0 = time.time()
+    timings: dict[str, float] = {}
+    prof = detect(source)
+    log(f"detected: {prof['framework']} {prof['entry']} db={prof['database']} python>=3.{prof['python_minor']}")
+    if prof["database"].startswith("unsupported"):
+        raise BuildError(f"未対応のデータベース: {prof['database']}")
+    timings["detect_s"] = time.time() - t0
+    exists = vm in subprocess.run(["limactl", "list", "-q"], capture_output=True, text=True).stdout.split()
+    if not exists:
+        subprocess.run(["limactl", "start", f"--name={vm}", "--plain", "--mount-none", "--cpus=4", "--memory=4", "--disk=20", "--tty=false",
+                        "template:ubuntu-24.04"], check=True, capture_output=True, timeout=900, stdin=subprocess.DEVNULL)
+    else:
+        subprocess.run(["limactl", "start", vm, "--tty=false"], capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+    timings["vm_s"] = time.time() - t0
+    # --- fetch phase: the only phase with network access --------------------------------------------------------
+    sh(vm, "sudo nft delete table inet vulnix_egress 2>/dev/null; true")
+    pkgs = "python3-venv python3-dev build-essential nftables curl libpq-dev" + (" postgresql" if prof["database"] == "postgres" else "")
+    sh(vm, f"export DEBIAN_FRONTEND=noninteractive; sudo apt-get update -q >/dev/null && sudo apt-get install -y -q {pkgs} >/dev/null")
+    timings["packages_s"] = time.time() - t0
+    base = f"~/slots/{slot}"
+    sh(vm, f"rm -rf {base}/app && mkdir -p {base}/app {base}/dyn ~/vx/aegis")
+    push_tar(vm, Path(source).expanduser(), f"{base}/app", (*SECRET_GLOBS, ".git", "node_modules", "venv", ".venv", "__pycache__"))
+    push_tar(vm, HERE.parent, "~/vx/aegis", ("__pycache__", "*.pyc", "data*"))
+    root = f"{base}/app/{prof['root']}".rstrip("/")
+    minor = prof["python_minor"]
+    venv = f"{base}/venv"
+    system_minor = int(sh(vm, "python3 -c 'import sys;print(sys.version_info.minor)'").strip())
+    if minor and minor > system_minor:
+        # a newer interpreter than the OS ships: uv (from PyPI) installs the official standalone build
+        sh(vm, f"[ -x ~/boot/bin/uv ] || (python3 -m venv ~/boot && ~/boot/bin/pip install -q uv) && ~/boot/bin/uv venv -q -p 3.{minor} {venv}")
+        pip = f"~/boot/bin/uv pip install -q --python {venv}/bin/python"
+    else:
+        sh(vm, f"[ -x {venv}/bin/python ] || python3 -m venv {venv}")
+        pip = f"{venv}/bin/pip install -q"
+    if prof["requirements"]:
+        sh(vm, f"cd {root} && {pip} -r requirements.txt")
+    if prof["dependencies"]:
+        quoted = " ".join("'" + d.replace("'", "") + "'" for d in prof["dependencies"])
+        sh(vm, f"cd {root} && {pip} {quoted}")
+    sh(vm, f"{pip} {'uvicorn' if prof['framework'] == 'fastapi' else 'werkzeug'}")
+    timings["dependencies_s"] = time.time() - t0
+    # --- synthetic configuration (written before the network is closed; values are synthetic) -------------------
+    db_pw = secrets.token_hex(12)
+    db_url = (f"postgresql+psycopg://vulnix:{db_pw}@127.0.0.1:5432/vx_{slot.replace('-', '_')}" if prof["database"] == "postgres"
+              else f"sqlite:///{root}/vulnix-synthetic.db")
+    env, admin = synthetic_settings(prof["settings"], prof["database"], db_url)
+    env.update(overrides)
+    app = {"framework": prof["framework"], "cwd": root, "entry": prof["entry"], "port": port, "venv": venv, "env": env,
+           "database": prof["database"], "db_password": db_pw if prof["database"] == "postgres" else None, "db_name": f"vx_{slot.replace('-', '_')}",
+           "alembic": prof["alembic"], "prestart": prof["prestart"], "source_prefix": prefix + (prof["root"] + "/" if prof["root"] else "")}
+    write_remote(vm, f"{base}/dyn/app.json", json.dumps(app))
+    if admin:
+        write_remote(vm, f"{base}/dyn/admin.json", json.dumps(admin))
+    # --- isolate and prepare ---------------------------------------------------------------------------------------
+    out = sh(vm, f"cd ~/vx && python3 -m aegis.local_validation.vmprep prepare --slot {slot}", timeout=900)
+    timings["prepare_s"] = time.time() - t0
+    result = json.loads(out.strip().splitlines()[-1])
+    return {"profile": {k: v for k, v in prof.items() if k != "settings"}, "settings": [f["name"] for f in prof["settings"]],
+            "admin_from_settings": bool(admin), "prepare": result, "timings": {k: round(v, 1) for k, v in timings.items()}}
+
+
+def register(registry: str, entry: dict) -> None:
+    p = Path(registry).expanduser()
+    items = json.loads(p.read_text()) if p.exists() else []
+    items = [e for e in items if not (e["org"] == entry["org"] and e["id"] == entry["id"])] + [entry]
+    old = os.umask(0o077)
+    try:
+        p.write_text(json.dumps(items, ensure_ascii=False, indent=1))
+        os.chmod(p, 0o600)
+    finally:
+        os.umask(old)
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--source", required=True)
+    ap.add_argument("--prefix", required=True, help="the folder's path prefix as the browser sees it, e.g. VAmPI/")
+    ap.add_argument("--vm", required=True)
+    ap.add_argument("--slot", required=True)
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--registry", required=True)
+    ap.add_argument("--org", default="default")
+    ap.add_argument("--id", required=True)
+    ap.add_argument("--title", required=True)
+    ap.add_argument("--set", action="append", default=[], help="NAME=VALUE configuration of the app (e.g. a feature switch)")
+    ap.add_argument("--detect-only", action="store_true")
+    a = ap.parse_args(argv)
+    if a.detect_only:
+        print(json.dumps(detect(a.source), ensure_ascii=False, indent=1))
+        return
+    overrides = dict(s.split("=", 1) for s in a.set)
+    report = build(a.source, a.vm, a.slot, a.port, overrides, a.prefix, log=lambda m: print(m, file=sys.stderr))
+    root = report["profile"]["root"]
+    register(a.registry, {"org": a.org, "id": a.id, "title": a.title, "vm": a.vm, "workdir": "~/vx",
+                          "plan": f"~/slots/{a.slot}/dyn/plan.json", "source": f"~/slots/{a.slot}/app/{root}".rstrip("/"),
+                          "source_prefix": a.prefix + (root + "/" if root else ""), "seed": f"~/slots/{a.slot}/dyn/seed.json",
+                          "tokens": f"~/slots/{a.slot}/dyn/tokens.env",
+                          "prepare": f"python3 -m aegis.local_validation.vmprep prepare --slot {a.slot}"})
+    print(json.dumps(report, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()

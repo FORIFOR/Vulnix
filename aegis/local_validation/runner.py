@@ -77,6 +77,28 @@ def _resolve(params: dict, refs: dict) -> dict | None:
     return out
 
 
+def _resolve_body(body, refs: dict):
+    """String values "seed:<name>" in a request body (unique e-mail addresses, user names) from this run's seed.
+    False when one is missing."""
+    if body is None:
+        return None
+    missing = []
+
+    def walk(v):
+        if isinstance(v, str) and v.startswith("seed:"):
+            r = refs.get(v[5:])
+            if not isinstance(r, str):
+                missing.append(v)
+            return r
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+    out = walk(body)
+    return False if missing else out
+
+
 def _probe(opener, state: dict | None, timeout: float, target: str = "", tokens: dict | None = None) -> str | None:
     """Digest of the test-database record the check may change (status + body), or None without a probe."""
     if not state:
@@ -122,7 +144,13 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
                             "source": planned["source"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {},
                             "note": "the synthetic record for this check could not be prepared"})
             continue
-        check = {**planned, "params": params, "state": {**state, "params": sparams} if state and "path" in state else state}
+        body = _resolve_body(planned.get("body"), refs or {})
+        if body is False:
+            results.append({"id": planned["id"], "kind": planned["kind"], "method": planned["method"], "path": planned["path"],
+                            "source": planned["source"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {},
+                            "note": "the synthetic values for this request could not be prepared"})
+            continue
+        check = {**planned, "body": body, "params": params, "state": {**state, "params": sparams} if state and "path" in state else state}
         # reads: the allowed baseline first (it proves the synthetic record is there and reachable);
         # changes (delete, update): the refused roles first, so the owner's own change cannot hide them
         reads = check["method"] in ("GET", "HEAD")

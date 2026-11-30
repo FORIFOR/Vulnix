@@ -365,7 +365,7 @@ class RuntimeValidationControl:
                       f"set -a && . {env['tokens']} && set +a && "
                       f"python3 -m aegis.local_validation.runner {env['plan']} --approve {job['plan_sha256']} --source {env['source']} "
                       f"--source-prefix '{env['source_prefix']}' --seed {env['seed']} --stop-file {stop} "
-                      f"--running-source ~/dyn/running-source --out {tmp} > /dev/null; head -c {MAX_OUTPUT} {tmp}; rm -f {tmp} {stop}")
+                      f"--running-source {env['seed'].rsplit('/', 1)[0]}/running-source --out {tmp} > /dev/null; head -c {MAX_OUTPUT} {tmp}; rm -f {tmp} {stop}")
             with svc._lock:
                 permit()
                 proc = self.spawn(env["vm"], script)

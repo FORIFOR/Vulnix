@@ -110,8 +110,11 @@ def validate(raw: dict) -> dict:
         if "allow" not in expect.values() or "deny" not in expect.values():
             raise PlanError(f"check {cid}: needs at least one allowed and one refused role")
         allow_proof = c.get("allow_proof", "marker")
-        if allow_proof not in ("marker", "status"):
-            raise PlanError(f"check {cid}: allow_proof is marker or status")
+        # scope: a list/profile route open to every caller in its own right; only the subject's data must stay out
+        if allow_proof not in ("marker", "status", "scope"):
+            raise PlanError(f"check {cid}: allow_proof is marker, status or scope")
+        if allow_proof == "scope" and (marker is None or method != "GET"):
+            raise PlanError(f"check {cid}: a scope check is a GET with a marker")
         if marker is None and allow_proof == "marker" and "allow" in expect.values():
             raise PlanError(f"check {cid}: an allowed baseline needs a marker (or allow_proof: status) to prove the route works")
         if method != "GET" and method != "HEAD" and not c.get("disposable"):
@@ -138,7 +141,7 @@ def validate(raw: dict) -> dict:
         if method not in ("GET", "HEAD") and state is None:
             raise PlanError(f"check {cid}: a changing request needs a state probe of the test database")
         body = c.get("body")
-        if body is not None and not isinstance(body, dict):
+        if body is not None and (not isinstance(body, dict) or len(json.dumps(body)) > 20000):
             raise PlanError(f"check {cid}: body must be a JSON object")
         out.append({"id": cid, "kind": kind, "method": method, "path": path, "params": {k: str(v) for k, v in params.items()},
                     "state": state, "marker": marker, "allow_proof": allow_proof, "expect": dict(expect), "body": body, "disposable": bool(c.get("disposable")),

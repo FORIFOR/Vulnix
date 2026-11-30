@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -101,8 +102,21 @@ def operations(spec: dict) -> list[dict]:
     return out
 
 
-def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "") -> object:
-    """A synthetic value for a schema. The first free-text field carries the marker."""
+ACCOUNT_PARAM = re.compile(r"^(?:user(?:_?name|_?id)?|uid|email|login|account(?:_?id)?|member_?id)$", re.I)
+ACCOUNT_PATH = re.compile(r"/(?:users?|accounts?|members?|profiles?)(?:/|$)", re.I)
+ME_PATH = re.compile(r"/(?:users?/)?me/?$", re.I)
+IDENTITY = re.compile(r"^(?:email|e_?mail|username|user_?name|login)$", re.I)
+ACCOUNT_MARK = marker("account")
+
+
+def _text(schema: dict) -> bool:
+    return schema.get("type") == "string" and "format" not in schema and "enum" not in schema
+
+
+def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", nonce: str | None = None) -> object:
+    """A synthetic value for a schema. Free-text fields carry the marker. Identity fields (e-mail, user name) are made
+    unique with the run's nonce; without a nonce (a plan that must stay the same between runs) they become
+    'seed:<name>' references that each run fills in."""
     schema = _deref(spec, schema)
     if "enum" in schema and schema["enum"]:
         return schema["enum"][0]
@@ -113,12 +127,11 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "") -
         out = {}
         for k, sub in props.items():
             sub_d = _deref(spec, sub)
-            # required fields, and text fields that can carry the marker
-            if k in required or (sub_d.get("type") == "string" and "format" not in sub_d and "enum" not in sub_d and depth == 0):
-                out[k] = synth(spec, sub_d, mark, depth + 1, k)
+            if k in required or (depth == 0 and (_text(sub_d) or IDENTITY.match(k))):
+                out[k] = synth(spec, sub_d, mark, depth + 1, k, nonce)
         return out
     if t == "array":
-        return [synth(spec, schema.get("items") or {}, mark, depth + 1, name)] if schema.get("minItems") else []
+        return [synth(spec, schema.get("items") or {}, mark, depth + 1, name, nonce)] if schema.get("minItems") else []
     if t == "integer":
         return max(1, int(schema.get("minimum", 1)))
     if t == "number":
@@ -126,9 +139,11 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "") -
     if t == "boolean":
         return False
     if t == "string" or not t:
-        fmt = schema.get("format")
-        if fmt == "email" or "email" in name.lower():
-            return f"{mark.lower()}@example.test"
+        fmt, low = schema.get("format"), name.lower()
+        if fmt == "email" or "email" in low or "mail" == low:
+            return f"{mark}.{nonce}@example.test" if nonce else f"seed:mail.{mark}"
+        if re.fullmatch(r"user_?name|login", low):
+            return f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}" if nonce else f"seed:name.{mark}"
         if fmt == "date-time":
             return "2026-01-01T00:00:00Z"
         if fmt == "date":
@@ -136,12 +151,25 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "") -
         if fmt == "uuid":
             h = hashlib.sha256((mark + name).encode()).hexdigest()
             return f"{h[:8]}-{h[8:12]}-4{h[13:16]}-8{h[17:20]}-{h[20:32]}"
-        if fmt in ("uri", "url") or "url" in name.lower():
+        if fmt in ("uri", "url") or "url" in low:
             return "http://127.0.0.1:9/" + mark  # a discard address on loopback; never fetched by the plan
-        if "password" in name.lower():
+        if "password" in low:
             return "Vx-" + hashlib.sha256(mark.encode()).hexdigest()[:20]
         return mark
     return None
+
+
+def _seed_values(body: object) -> set[str]:
+    out = set()
+    if isinstance(body, str) and body.startswith("seed:"):
+        out.add(body[5:])
+    elif isinstance(body, dict):
+        for v in body.values():
+            out |= _seed_values(v)
+    elif isinstance(body, list):
+        for v in body:
+            out |= _seed_values(v)
+    return out
 
 
 # --- the plan --------------------------------------------------------------------------------------------------------
@@ -150,18 +178,32 @@ def _hint(hints: dict, method: str, path: str) -> dict:
     return hints.get(f"{method} {path}") or {}
 
 
+def _account_op(o: dict) -> bool:
+    return len(o["params"]) == 1 and bool(ACCOUNT_PARAM.match(o["params"][0])) and bool(ACCOUNT_PATH.search(o["path"])) \
+        and not SIGNUP.search(o["path"]) and not LOGIN.search(o["path"])
+
+
+def _account_kind(param: str) -> str:
+    p = param.lower()
+    return "email" if "mail" in p else "id" if re.search(r"id$", p) else "username"
+
+
 def families(ops: list[dict]) -> dict[str, dict]:
     """Collections with a create endpoint: POST /x, and items /x/{id} (+ sub-resources /x/{id}/y)."""
     out: dict[str, dict] = {}
     creates = {o["path"].rstrip("/") or "/": o for o in ops if o["method"] == "POST" and not o["params"] and o["body"] is not None}
     for o in ops:
         m = re.fullmatch(r"(.*?)/\{([A-Za-z_][A-Za-z0-9_]*)\}(/.*)?", o["path"])
-        if not m or len(o["params"]) != 1:
+        if not m or len(o["params"]) != 1 or _account_op(o):
             continue
         base = m.group(1) or "/"
         if base in creates and not SIGNUP.search(base + "/") and not LOGIN.search(base + "/"):
             out.setdefault(base, {"create": creates[base], "param": m.group(2), "ops": []})["ops"].append(o)
     return out
+
+
+def _name(path: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", ".", path).strip(".") or "root"
 
 
 def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = None, title: str = "") -> dict:
@@ -173,6 +215,10 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
     role_specs = {r: {"token_env": ROLE_ENV[r]} for r in ("subject", "other_org", "admin") if r in roles}
     role_specs["anonymous"] = None
     have_admin = "admin" in roles
+    deny = {"other_org": "deny", "anonymous": "deny"}
+
+    def gap(o, reason):
+        gaps.append({"method": o["method"], "path": o["path"], "reason": reason})
 
     def add(cid, **c):
         # roles whose test account could not be made are left out; a check without both an allowed and a refused
@@ -181,48 +227,88 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
         if "allow" not in expect.values() or "deny" not in expect.values():
             gaps.append({"method": c["method"], "path": c["path"], "reason": "試験用アカウントを用意できず、許可側と拒否側の両方を試せない"})
             return
-        checks.append({"id": cid, **c, "expect": expect})
+        checks.append({"id": cid, "source": None, **c, "expect": expect})
 
+    def update_body(o, mark):
+        if o["body"] is None or o["content_type"] != "application/json":
+            return None, "更新の本文（JSON）の定義がない"
+        body = synth(spec, o["body"], mark)
+        if not isinstance(body, dict) or mark not in json.dumps(body):
+            return None, "更新内容に読み戻せる項目がない（パスワードなど）"
+        return body, None
+
+    # records the app lets an account create: ownership of reading, changing, deleting them; lists must not leak them
     for base, f in sorted(fam.items()):
-        name = base.strip("/").replace("/", ".") or "root"
-        mark = marker(base)
+        name, mark, p = _name(base), marker(base), f["param"]
         covered.add(("POST", f["create"]["path"]))
-        item_get = next((o for o in f["ops"] if o["method"] == "GET" and o["path"] == f"{base}/{{{f['param']}}}"), None)
-        has_text = isinstance(synth(spec, f["create"]["body"] or {}, mark), dict) and mark in json.dumps(synth(spec, f["create"]["body"] or {}, mark))
+        item = f"{base}/{{{p}}}"
+        item_get = next((o for o in f["ops"] if o["method"] == "GET" and o["path"] == item), None)
+        create_body = synth(spec, f["create"]["body"] or {}, mark)
+        has_text = mark in json.dumps(create_body)
         for o in f["ops"]:
             key = (o["method"], o["path"])
             covered.add(key)
-            p = f["param"]
-            deny = {"other_org": "deny", "anonymous": "deny"}
             if ADMINISH.search(o["path"]) or _hint(hints, *key).get("admin"):
-                gaps.append({"method": o["method"], "path": o["path"], "reason": "管理用の記録：管理者の記録は汎用の手順では作れない"})
+                gap(o, "管理用の記録：管理者の記録は汎用の手順では作れない")
                 continue
-            sub = o["path"] != f"{base}/{{{p}}}"
+            sub = o["path"] != item
             if o["method"] == "GET":
-                proof_marker = mark if (not sub and has_text) else None
-                suffix = re.sub(r"[^A-Za-z0-9_.-]+", ".", o["path"][len(f"{base}/{{{p}}}"):]).strip(".")
-                add(f"{name}.read" + (f".{suffix}" if sub else ""), kind="object_ownership", method="GET", path=o["path"],
-                    params={p: f"seed:{name}.read"}, marker=proof_marker, allow_proof="marker" if proof_marker else "status",
-                    expect={"subject": "allow", **deny}, source=None)
+                proof = mark if (not sub and has_text) else None
+                add(f"{name}.read" + (f".{_name(o['path'][len(item):])}" if sub else ""), kind="object_ownership", method="GET", path=o["path"],
+                    params={p: f"seed:{name}.read"}, marker=proof, allow_proof="marker" if proof else "status", expect={"subject": "allow", **deny})
             elif o["method"] in ("PATCH", "PUT", "DELETE") and not sub:
                 if not item_get:
-                    gaps.append({"method": o["method"], "path": o["path"], "reason": "記録を読み戻すAPIがなく、変更を観測できない"})
+                    gap(o, "記録を読み戻すAPIがなく、変更を観測できない")
                     continue
-                purpose = "delete" if o["method"] == "DELETE" else "update"
-                body = None
+                purpose, body, watch = ("delete", None, None) if o["method"] == "DELETE" else ("update", None, marker(base + "#u"))
                 if purpose == "update":
-                    body = synth(spec, o["body"] or {}, mark + "U") if o["body"] is not None else None
-                    if not isinstance(body, dict) or o["content_type"] != "application/json":
-                        gaps.append({"method": o["method"], "path": o["path"], "reason": "更新の本文（JSON）の定義がない"})
+                    body, why = update_body(o, watch)
+                    if why:
+                        gap(o, why)
                         continue
-                    body = json.loads(json.dumps(body).replace(mark + "U", marker(base + "#u")))
                 add(f"{name}.{purpose}", kind="object_ownership", method=o["method"], path=o["path"], params={p: f"seed:{name}.{purpose}"},
                     marker=None, allow_proof="status", disposable=True, body=body,
-                    state={"path": item_get["path"], "params": {p: f"seed:{name}.{purpose}"}, "as": "subject",
-                           "watch": marker(base + "#u") if purpose == "update" else None},
-                    expect={**deny, "subject": "allow"}, source=None)
+                    state={"path": item_get["path"], "params": {p: f"seed:{name}.{purpose}"}, "as": "subject", "watch": watch},
+                    expect={**deny, "subject": "allow"})
             else:
-                gaps.append({"method": o["method"], "path": o["path"], "reason": "下位リソースの変更は未対応"})
+                gap(o, "下位リソースの変更は未対応")
+        lst = next((o for o in ops if o["method"] == "GET" and o["path"].rstrip("/") == base.rstrip("/") and not o["params"]), None)
+        if lst and has_text:
+            covered.add(("GET", lst["path"]))
+            add(f"{name}.list", kind="information_exposure", method="GET", path=lst["path"], params={}, marker=mark, allow_proof="scope",
+                expect={"subject": "allow", **deny}, scope_ref=f"{name}.read")
+
+    # the accounts themselves: another account must not read or change the subject's account
+    for o in ops:
+        key = (o["method"], o["path"])
+        if key in covered or not _account_op(o):
+            continue
+        covered.add(key)
+        p = o["params"][0]
+        ref = f"seed:account.subject.{_account_kind(p)}"
+        if o["method"] == "GET":
+            if _account_kind(p) == "email":
+                gap(o, "アカウントをメールアドレスで指定：応答の印が要求由来か区別できず、公開範囲も不明")
+                continue
+            add(f"account.read.{_name(o['path'])}", kind="object_ownership", method="GET", path=o["path"], params={p: ref},
+                marker=ACCOUNT_MARK, allow_proof="marker", expect={"subject": "allow", **deny})
+        elif o["method"] in ("PUT", "PATCH"):
+            back = next((x for x in ops if x["method"] == "GET" and _account_op(x) and x["path"].count("/") <= o["path"].count("/")
+                         and o["path"].startswith(x["path"].rstrip("/"))), None)
+            if not back:
+                gap(o, "アカウントを読み戻すAPIがなく、変更を観測できない")
+                continue
+            watch = marker(o["path"] + "#u")
+            body, why = update_body(o, watch)
+            if why:
+                gap(o, why)
+                continue
+            add(f"account.update.{_name(o['path'])}", kind="object_ownership", method=o["method"], path=o["path"], params={p: ref},
+                marker=None, allow_proof="status", disposable=True, body=body,
+                state={"path": back["path"], "params": {back["params"][0]: f"seed:account.subject.{_account_kind(back['params'][0])}"}, "as": "subject", "watch": watch},
+                expect={**deny, "subject": "allow"})
+        else:
+            gap(o, "アカウントの削除・作成：使い捨てアカウントでの検証は未対応")
 
     for o in ops:
         key = (o["method"], o["path"])
@@ -230,18 +316,22 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
             continue
         h = _hint(hints, *key)
         if SIGNUP.search(o["path"]) or LOGIN.search(o["path"]):
-            gaps.append({"method": o["method"], "path": o["path"], "reason": "登録・ログイン：試験用アカウントの作成に使用"})
+            gap(o, "登録・ログイン：試験用アカウントの作成に使用")
             continue
         if o["params"]:
-            gaps.append({"method": o["method"], "path": o["path"], "reason": "このパラメーターの合成データを作るAPIがない"})
+            gap(o, "このパラメーターの合成データを作るAPIがない")
             continue
         if o["method"] != "GET":
-            gaps.append({"method": o["method"], "path": o["path"], "reason": "使い捨てにできる記録がない変更要求"})
+            gap(o, "使い捨てにできる記録がない変更要求")
             continue
-        cid = "auth." + (o["path"].strip("/").replace("/", ".") or "root")
-        if ADMINISH.search(o["path"]) or h.get("admin"):
+        cid = "auth." + _name(o["path"])
+        if ACCOUNT_PATH.search(o["path"]) and not ME_PATH.search(o["path"]):
+            # a list of accounts: the subject's private data (its e-mail) must reach only those allowed to list
+            add("account.list." + _name(o["path"]), kind="information_exposure", method="GET", path=o["path"], params={}, marker=ACCOUNT_MARK,
+                allow_proof="scope", expect={("admin" if have_admin else "subject"): "allow", **deny}, source=h.get("source"))
+        elif ADMINISH.search(o["path"]) or h.get("admin"):
             if not have_admin:
-                gaps.append({"method": "GET", "path": o["path"], "reason": "管理機能：管理者の試験用アカウントがなく、正常動作を確認できない"})
+                gap(o, "管理機能：管理者の試験用アカウントがなく、正常動作を確認できない")
                 continue
             add(cid, kind="function_level", method="GET", path=o["path"], params={}, marker=None, allow_proof="status",
                 expect={"admin": "allow", "subject": "deny", "anonymous": "deny"}, source=h.get("source"))
@@ -250,7 +340,11 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
                 expect={"subject": "allow", "anonymous": "deny"}, source=h.get("source"))
         else:
             # the intended access cannot be read from the code or the API description: not called a weakness
-            gaps.append({"method": "GET", "path": o["path"], "reason": "認証の宣言・検出なし：本来の公開範囲が不明（脆弱性とは判定しない）"})
+            gap(o, "認証の宣言・検出なし：本来の公開範囲が不明（脆弱性とは判定しない）")
+    for c in checks:
+        c.pop("scope_ref", None)
+    # reads first, changes last: a change to the subject's own account must not hide what later reads look for
+    checks.sort(key=lambda c: (c.get("disposable", False), c["id"].startswith("account.") and c.get("disposable", False)))
     raw = {"version": 1, "title": title or "Generated A2B plan", "target": target,
            "environment": "isolated copy, synthetic accounts and records, outbound blocked",
            "roles": role_specs, "checks": checks[:200], "unplanned": gaps}
@@ -301,12 +395,12 @@ def _call(url: str, method: str = "GET", body: object = None, token: str | None 
 
 # --- test accounts ---------------------------------------------------------------------------------------------------
 
-def firebase_accounts(auth_host: str, project: str, admin_claims: dict | None) -> dict[str, str]:
+def firebase_accounts(auth_host: str, project: str, admin_claims: dict | None) -> tuple[dict[str, str], dict[str, dict]]:
     """Users of the Firebase Auth emulator (loopback). The emulator accepts any API key and 'Bearer owner' as admin."""
     if not project.startswith("demo-"):
         raise ValueError("only demo-* (emulator-only) projects")
     base = f"http://{auth_host}/identitytoolkit.googleapis.com/v1"
-    tokens = {}
+    tokens, idents = {}, {}
     for role in ("subject", "other_org") + (("admin",) if admin_claims else ()):
         email, password = f"vulnix-{role.replace('_', '-')}@example.test", "Vx-" + hashlib.sha256(role.encode()).hexdigest()[:20]
         status, body, _ = _call(f"{base}/accounts:signInWithPassword?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
@@ -320,38 +414,84 @@ def firebase_accounts(auth_host: str, project: str, admin_claims: dict | None) -
             status, body, _ = _call(f"{base}/accounts:signInWithPassword?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
         if status == 200 and isinstance(body, dict) and body.get("idToken"):
             tokens[role] = body["idToken"]
-    return tokens
+            idents[role] = {"email": email, "id": str(body.get("localId", ""))}
+    return tokens, idents
 
 
-def app_accounts(spec: dict, target: str) -> tuple[dict[str, str], list[str]]:
-    """The application's own sign-up and login endpoints, with synthetic users. Administrators are not created."""
+def _token(resp: object) -> str | None:
+    """An access token in a login response: a string under a key naming a token, or a JWT-shaped string."""
+    if isinstance(resp, str):
+        return resp if re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", resp.strip('"')) else None
+    if isinstance(resp, dict):
+        for k, v in resp.items():
+            if isinstance(v, str) and "token" in k.lower() and "type" not in k.lower() and "refresh" not in k.lower():
+                return v
+        for v in resp.values():
+            got = _token(v)
+            if got:
+                return got
+    return None
+
+
+def _login(spec: dict, target: str, ident: str, secret: str, signup_body: dict | None = None) -> tuple[str | None, int | None]:
+    login = next((o for o in operations(spec) if o["method"] == "POST" and LOGIN.search(o["path"]) and o["body"]), None)
+    if not login:
+        return None, None
+    props = (login["body"] or {}).get("properties") or {}
+    user_key = next((k for k in props if re.fullmatch(r"(?i)username|user_?name|email|login|user", k)), None)
+    pass_key = next((k for k in props if "password" in k.lower()), None)
+    if not user_key or not pass_key:
+        return None, None
+    value = (signup_body or {}).get(user_key) or ident
+    status, resp, _ = _call(target + login["path"], "POST", {user_key: value, pass_key: secret}, form=login["content_type"] != "application/json")
+    return _token(resp), status
+
+
+def _whoami(spec: dict, target: str, token: str) -> dict:
+    found: dict = {}
+    for me in (o for o in operations(spec) if o["method"] == "GET" and ME_PATH.search(o["path"]) and not o["params"]):
+        status, resp, _ = _call(target + me["path"], token=token)
+        if status == 200 and isinstance(resp, dict):
+            found = {**resp, **found}
+            if any(isinstance(resp.get(k), (str, int)) for k in ID_KEYS):
+                return {**found, **resp}
+    return found
+
+
+def app_accounts(spec: dict, target: str, nonce: str, admin: dict | None = None) -> tuple[dict[str, str], dict[str, dict], list[str]]:
+    """Fresh synthetic users through the application's own sign-up and login (unique per run). An administrator only
+    from credentials the environment builder put into the app's synthetic configuration."""
     ops = operations(spec)
-    notes = []
+    notes, tokens, idents = [], {}, {}
     signup = next((o for o in ops if o["method"] == "POST" and SIGNUP.search(o["path"]) and o["body"]), None)
-    login = next((o for o in ops if o["method"] == "POST" and LOGIN.search(o["path"]) and o["body"]), None)
-    if not signup or not login:
-        return {}, ["no sign-up or login endpoint in the API description"]
-    tokens = {}
-    for role in ("subject", "other_org"):
-        mark = marker("account:" + role)
-        body = synth(spec, signup["body"], mark)
+    if not signup:
+        notes.append("no sign-up endpoint in the API description")
+    for role in ("subject", "other_org") if signup else ():
+        # only the subject's account carries the marker the plan looks for; the other account must not
+        body = synth(spec, signup["body"], ACCOUNT_MARK if role == "subject" else marker("account:" + role), nonce=f"{nonce}{role[:1]}")
         if not isinstance(body, dict):
-            return {}, ["the sign-up body could not be synthesised"]
-        _call(target + signup["path"], "POST", body, form=signup["content_type"] != "application/json")
-        props = (login["body"] or {}).get("properties") or {}
-        user_key = next((k for k in ("username", "email", "login") if k in props), None)
-        pass_key = next((k for k in ("password",) if k in props), None)
-        if not user_key or not pass_key:
-            return {}, ["the login body has no user name and password"]
-        ident = next((body[k] for k in ("email", "username", "login") if k in body), None)
-        secret = body.get("password")
-        status, resp, _ = _call(target + login["path"], "POST", {user_key: ident, pass_key: secret}, form=login["content_type"] != "application/json")
-        token = next((resp.get(k) for k in TOKEN_KEYS if isinstance(resp, dict) and isinstance(resp.get(k), str)), None)
+            notes.append("the sign-up body could not be synthesised")
+            break
+        status, resp, _ = _call(target + signup["path"], "POST", body, form=signup["content_type"] != "application/json")
+        email = next((v for k, v in body.items() if "mail" in k.lower() and isinstance(v, str)), None)
+        user = next((v for k, v in body.items() if re.fullmatch(r"(?i)user_?name|login", k) and isinstance(v, str)), None)
+        secret = next((v for k, v in body.items() if "password" in k.lower()), None)
+        token, lstatus = _login(spec, target, email or user or "", secret or "", body)
+        if not token:
+            notes.append(f"{role}: sign-up {status}, login {lstatus}")
+            continue
+        tokens[role] = token
+        me = _whoami(spec, target, token)
+        rid = next((str(me[k]) for k in ID_KEYS if isinstance(me.get(k), (str, int)) and SAFE_ID.fullmatch(str(me[k]))), None) or \
+            next((str(resp[k]) for k in ID_KEYS if isinstance(resp, dict) and isinstance(resp.get(k), (str, int)) and SAFE_ID.fullmatch(str(resp[k]))), None)
+        idents[role] = {k: v for k, v in {"email": email, "username": user or me.get("username"), "id": rid}.items() if isinstance(v, str)}
+    if admin and admin.get("username") and admin.get("password"):
+        token, lstatus = _login(spec, target, admin["username"], admin["password"])
         if token:
-            tokens[role] = token
+            tokens["admin"] = token
         else:
-            notes.append(f"login for {role} failed (status {status})")
-    return tokens, notes
+            notes.append(f"admin login {lstatus}")
+    return tokens, idents, notes
 
 
 # --- synthetic records -----------------------------------------------------------------------------------------------
@@ -375,55 +515,95 @@ def _id_of(body: object, headers: dict, param: str) -> str | None:
     return None
 
 
-def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict) -> dict:
-    """Fresh records for every 'seed:<name>' the plan uses, created as the subject through the app's own API."""
+def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict, nonce: str, idents: dict | None = None) -> dict:
+    """Fresh records for every 'seed:<name>' the plan uses, created as the subject through the app's own API, plus the
+    unique values its request bodies need."""
     fam = families(operations(spec))
-    wanted = sorted({v[5:] for c in plan["checks"] for v in c["params"].values() if v.startswith("seed:")})
-    refs, failures = {}, []
+    refs: dict[str, str] = {}
+    failures = []
+    for role, ident in (idents or {}).items():
+        for k, v in ident.items():
+            refs[f"account.{role}.{k}"] = v
+    wanted = sorted({v[5:] for c in plan["checks"] for v in c["params"].values() if v.startswith("seed:")} |
+                    {v[5:] for c in plan["checks"] if c.get("state") and "params" in c["state"] for v in c["state"]["params"].values() if v.startswith("seed:")})
+    for c in plan["checks"]:
+        for ref in _seed_values(c.get("body")):
+            kind, mark = ref.split(".", 1)
+            refs[ref] = f"{mark}.{nonce}@example.test" if kind == "mail" else f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}"
     for ref in wanted:
+        if ref in refs:
+            continue
+        if ref.startswith("account."):
+            failures.append({"ref": ref, "reason": "the account identifier is unknown"})
+            continue
         name, purpose = ref.rsplit(".", 1)
-        base = next((b for b in fam if (b.strip("/").replace("/", ".") or "root") == name), None)
+        base = next((b for b in fam if _name(b) == name), None)
         if base is None or "subject" not in tokens:
             failures.append({"ref": ref, "reason": "no create endpoint or no subject account"})
             continue
         f = fam[base]
-        body = synth(spec, f["create"]["body"] or {}, marker(base))
+        body = synth(spec, f["create"]["body"] or {}, marker(base), nonce=nonce + purpose[:1])
+        natural = isinstance(body, dict) and f["param"] in body
+        if natural:  # the record is addressed by a field of its own (a title, a slug): unique per run and purpose
+            body[f["param"]] = f"vx{nonce}{purpose}"
         status, resp, headers = _call(target + f["create"]["path"], "POST", body, tokens["subject"], form=f["create"]["content_type"] != "application/json")
-        rid = _id_of(resp, headers, f["param"]) if status and 200 <= status < 300 else None
+        ok = bool(status and 200 <= status < 300)
+        rid = (_id_of(resp, headers, f["param"]) if ok else None) or (body[f["param"]] if ok and natural else None)
         if rid:
-            refs[ref] = rid
+            refs[ref] = str(rid)
         else:
             failures.append({"ref": ref, "reason": f"create returned {status}"})
     return {"refs": refs, "failures": failures}
+
+
+OPENAPI_PATHS = ("/openapi.json", "/api/openapi.json", "/api/v1/openapi.json", "/v1/openapi.json", "/swagger.json", "/api/swagger.json",
+                 "/docs/openapi.json", "/api-docs", "/v3/api-docs")
+
+
+def discover(target: str, path: str | None = None) -> tuple[str | None, dict | None]:
+    for p in ([path] if path else OPENAPI_PATHS):
+        status, spec, _ = _call(target + p)
+        if status == 200 and isinstance(spec, dict) and isinstance(spec.get("paths"), dict):
+            return p, spec
+    return None, None
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--target", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--openapi", default="/openapi.json", help="path of the API description on the target")
+    ap.add_argument("--openapi", help="path of the API description on the target (default: common locations)")
     ap.add_argument("--firebase-auth", help="host:port of the Firebase Auth emulator (loopback)")
     ap.add_argument("--project", default="")
     ap.add_argument("--admin-claims", help="custom claims that make an administrator, as JSON")
+    ap.add_argument("--admin-login", help="file with {\"username\", \"password\"} of the administrator in the app's synthetic configuration")
     ap.add_argument("--hints", help="static-analysis hints: {\"GET /path\": {\"auth\": true, \"admin\": false, \"source\": {...}}}")
     ap.add_argument("--title", default="")
     a = ap.parse_args(argv)
     target = _loopback(a.target)
-    status, spec, _ = _call(target + a.openapi)
-    if status != 200 or not isinstance(spec, dict):
-        raise SystemExit(f"the API description could not be read ({status})")
+    where, spec = discover(target, a.openapi)
+    if spec is None:
+        raise SystemExit("the API description could not be read")
+    nonce = secrets.token_hex(3)
     notes: list[str] = []
+    idents: dict = {}
     if a.firebase_auth:
-        tokens = firebase_accounts(a.firebase_auth, a.project, json.loads(a.admin_claims) if a.admin_claims else None)
+        tokens, idents = firebase_accounts(a.firebase_auth, a.project, json.loads(a.admin_claims) if a.admin_claims else None)
     else:
-        tokens, notes = app_accounts(spec, target)
-    hints = json.load(open(a.hints)) if a.hints else {}
+        admin = None
+        if a.admin_login:
+            with open(os.path.expanduser(a.admin_login), encoding="utf-8") as f:
+                admin = json.load(f)
+        tokens, idents, notes = app_accounts(spec, target, nonce, admin)
+    hints = {}
+    if a.hints:
+        with open(a.hints, encoding="utf-8") as f:
+            hints = json.load(f)
     plan = build_plan(spec, target, set(tokens), hints, a.title)
     out = os.path.expanduser(a.out_dir)
     os.makedirs(out, exist_ok=True)
-    seeded = seed(spec, target, tokens, plan)
-    seeded["accounts"] = sorted(tokens)
-    seeded["notes"] = notes
+    seeded = seed(spec, target, tokens, plan, nonce, idents)
+    seeded.update({"accounts": sorted(tokens), "notes": notes, "openapi": where})
     old = os.umask(0o077)
     try:
         with open(os.path.join(out, "tokens.env"), "w") as f:
@@ -437,7 +617,7 @@ def main(argv: list[str] | None = None) -> None:
     with open(os.path.join(out, "seed.json"), "w", encoding="utf-8") as f:
         json.dump(seeded, f, ensure_ascii=False, indent=1)
     print(json.dumps({"checks": len(plan["checks"]), "unplanned": len(plan.get("unplanned", [])), "accounts": sorted(tokens),
-                      "records": len(seeded["refs"]), "record_failures": len(seeded["failures"]), "notes": notes}))
+                      "records": len(seeded["refs"]), "record_failures": len(seeded["failures"]), "notes": notes, "openapi": where}))
 
 
 if __name__ == "__main__":

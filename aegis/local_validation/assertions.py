@@ -41,6 +41,9 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
     if role != "anonymous" and status == 401:
         # the test credential was not accepted: nothing about authorization was observed
         return INCONCLUSIVE
+    if 200 <= status < 300 and allow_proof == "scope":
+        # a list or profile the refused role may see in its own right: the subject's data was not in it
+        return DEFENDED
     if 200 <= status < 300:
         # status-proof checks are routes whose success is the capability itself (issuing a share link, deleting,
         # changing a record): a refused role that succeeds has done it ("request succeeded", not "data shown").
