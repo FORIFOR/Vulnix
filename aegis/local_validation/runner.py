@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -63,10 +64,30 @@ def _request(opener, target: str, check: dict, token: str | None, timeout: float
         return None, b"", time.monotonic() - started
 
 
-def _probe(opener, state: dict | None, timeout: float) -> str | None:
+def _resolve(params: dict, refs: dict) -> dict | None:
+    """Fixed values as they are; "seed:<name>" from this run's synthetic records. None when a record is missing."""
+    out = {}
+    for k, v in params.items():
+        if v.startswith("seed:"):
+            r = refs.get(v[5:])
+            if not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", r):
+                return None
+            v = r
+        out[k] = v
+    return out
+
+
+def _probe(opener, state: dict | None, timeout: float, target: str = "", tokens: dict | None = None) -> str | None:
     """Digest of the test-database record the check may change (status + body), or None without a probe."""
     if not state:
         return None
+    if "path" in state:  # read back through the application, as the given role (already resolved)
+        token = (tokens or {}).get(state["as"])
+        status, body, _ = _request(opener, target, {"path": state["path"], "params": state["params"], "body": None, "method": "GET"}, token, timeout)
+        if status is None:
+            return "unreachable"
+        watch = state.get("watch")
+        return f"{status}|{bool(watch) and watch.encode() in body}"
     req = urllib.request.Request(state["probe"], method="GET")
     if state.get("probe_auth") == "emulator-owner":
         req.add_header("Authorization", "Bearer owner")  # the Firestore emulator's own admin access, not a credential
@@ -84,14 +105,24 @@ def _probe(opener, state: dict | None, timeout: float) -> str | None:
 
 
 def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dict | None = None, bindings: dict | None = None,
-        stop_file: str | None = None) -> dict:
+        stop_file: str | None = None, refs: dict | None = None) -> dict:
     opener = _opener()
     stopped = lambda: bool(stop_file) and os.path.exists(stop_file)
     tokens = {r: (env.get(s["token_env"]) if s else None) for r, s in plan["roles"].items()}
     missing = sorted(r for r, s in plan["roles"].items() if s and not tokens[r])
     results = []
-    for check in plan["checks"]:
+    for planned in plan["checks"]:
         roles = {}
+        params = _resolve(planned["params"], refs or {})
+        state = planned.get("state")
+        sparams = _resolve(state["params"], refs or {}) if state and "path" in state else {}
+        if params is None or sparams is None:
+            # the synthetic record this check needs could not be created in this run: recorded, never skipped silently
+            results.append({"id": planned["id"], "kind": planned["kind"], "method": planned["method"], "path": planned["path"],
+                            "source": planned["source"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {},
+                            "note": "the synthetic record for this check could not be prepared"})
+            continue
+        check = {**planned, "params": params, "state": {**state, "params": sparams} if state and "path" in state else state}
         # reads: the allowed baseline first (it proves the synthetic record is there and reachable);
         # changes (delete, update): the refused roles first, so the owner's own change cannot hide them
         reads = check["method"] in ("GET", "HEAD")
@@ -102,9 +133,9 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
             if role in missing:
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
-            before = _probe(opener, check.get("state"), timeout)
+            before = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
             status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
-            after = _probe(opener, check.get("state"), timeout)
+            after = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
             probe_failed = before is not None and "unreachable" in (before, after)
             changed = None if before is None or probe_failed else before != after
             seen = bool(check["marker"]) and check["marker"].encode() in body
@@ -170,8 +201,16 @@ def main(argv: list[str] | None = None) -> None:
                                   "reason": None if source and loaded == source["sha256"] else "the running application may have been started from other code"}
     attestation["ok"] = attestation["egress"]["ok"] and attestation["application"]["ok"] and attestation["code_loaded"]["ok"]
     bindings = {"source": source, "seed_sha256": attest.file_sha256(args.seed)}
+    refs = {}
+    if args.seed:
+        try:
+            with open(args.seed, encoding="utf-8") as f:
+                loaded_seed = json.load(f)
+            refs = loaded_seed.get("refs", {}) if isinstance(loaded_seed, dict) and isinstance(loaded_seed.get("refs"), dict) else {}
+        except (OSError, ValueError):
+            refs = {}
     try:
-        report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings, stop_file=args.stop_file)
+        report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings, stop_file=args.stop_file, refs=refs)
     except SystemExit:
         print(json.dumps({"kind": "vulnix.runtime_a2b.v1", "stopped": True}))
         sys.exit(3)

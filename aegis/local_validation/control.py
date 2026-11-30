@@ -304,6 +304,10 @@ class RuntimeValidationControl:
             if verdict == assertions.CHECK_DEFENDED and not isolated:
                 verdict = assertions.CHECK_UNVERIFIED
             results.append({"id": c["id"], "kind": c["kind"], "method": c["method"], "path": c["path"], "verdict": verdict, "roles": roles})
+        # a planned check the VM did not report is unverified, never silently absent
+        reported = {r["id"] for r in results}
+        results += [{"id": c["id"], "kind": c["kind"], "method": c["method"], "path": c["path"], "verdict": assertions.CHECK_UNVERIFIED, "roles": {}}
+                    for c in plan["checks"] if c["id"] not in reported]
         b = raw.get("bindings") if isinstance(raw.get("bindings"), dict) else {}
         src = b.get("source") if isinstance(b.get("source"), dict) else {}
         summary = {}
@@ -318,7 +322,7 @@ class RuntimeValidationControl:
                 "bindings": {"source": {"sha256": str(src.get("sha256", ""))[:64], "files": src.get("files") if isinstance(src.get("files"), int) else 0,
                                         "prefix": env["source_prefix"]},
                              "seed_sha256": str(b.get("seed_sha256") or "")[:64], "plan_sha256": str(raw.get("plan_sha256", ""))[:64]},
-                "summary": summary, "results": results}
+                "summary": summary, "results": results, "unplanned": plan.get("unplanned", [])}
 
     def _execute(self, job, starter, approval):
         svc = self.service

@@ -7,6 +7,7 @@ import RuntimeDefense from "./RuntimeDefense";
 import ReviewedDefense from "./ReviewedDefense";
 import DefenseOverview from "./DefenseOverview";
 import { SecurityGraphPanel } from "@/components/security/SecurityGraphPanel";
+import { RuntimeApprovalRequest } from "@/components/security/RuntimeValidation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/useSession";
 import { catalogSources, osvSources, type CatalogSource } from "@/lib/catalogUpdate";
@@ -79,6 +80,8 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [ended, setEnded] = useState<"timeout" | "cancelled" | null>(null);
   const running = useRef<(() => void) | null>(null);
+  // picking a folder starts the scan (no extra click); the scan itself never runs or sends the code
+  const autoScan = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -214,6 +217,14 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
     }
   }
 
+  useEffect(() => {
+    if (!autoScan.current) return;
+    if (!files.length || !selected.size) { autoScan.current = false; return; }  // only right after a pick
+    if (!cacheReady) return;
+    autoScan.current = false;
+    run("local");
+  }); // runs after the render that carries the picked files
+
   const folders = useMemo(() => {
     const by = new Map<string, File[]>();
     for (const f of files) { const k = f.webkitRelativePath.split("/")[0]; if (!by.has(k)) by.set(k, []); by.get(k)!.push(f); }
@@ -234,6 +245,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
     <main className="mx-auto max-w-3xl space-y-5 p-4 md:p-8">
       <Suspense><LocalProjectContext /></Suspense>
       <h1 className="text-2xl font-bold">ローカルプロジェクトの診断</h1>
+      <RuntimeApprovalRequest />
       <p className="text-sm text-zinc-600 dark:text-zinc-300">プロジェクトのフォルダを選ぶと、設定・依存関係・関連ソースをブラウザ内で調べます。実行時の防御は、対応する許可済み防御テストから確認します。</p>
       <fieldset className="flex flex-wrap gap-4">
         <legend className="mb-2 font-medium">検証項目</legend>
@@ -251,7 +263,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             picked again) and would then read "not selected"; the status line says what is chosen */}
         <p className="text-sm font-semibold">プロジェクトフォルダを選択</p>
         <label onClick={(event) => { if (event.target !== folderInput.current) adding.current = false; }} className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
-          {files.length ? "別のフォルダを選ぶ" : "フォルダを選ぶ"}
+          {files.length ? "別のフォルダを選ぶ" : "フォルダを選ぶ（選ぶと診断が始まります）"}
           <input ref={folderInput} type="file" aria-label="プロジェクトフォルダを選択" {...{ webkitdirectory: "" }} multiple disabled={busy} className="sr-only" onChange={(event) => {
             const list = event.target.files;
             // files the scan never reads (images, generated reports) only have their names checked
@@ -266,6 +278,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
               const replaced = new Set(picked.map(top));
               if (picked.length) setFiles([...files.filter((f) => !replaced.has(top(f))), ...picked]);
             } else setFiles(picked);
+            autoScan.current = picked.length > 0;
             adding.current = false;
             setReport(null);
             setResults(null);

@@ -50,10 +50,12 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
 
 
 def check_verdict(roles: dict[str, str]) -> str:
-    if any(v == BASELINE_FAILED for v in roles.values()):
-        return CHECK_UNVERIFIED
+    # a refused role that saw the protected data or changed the record is a breach on its own evidence, even when
+    # the owner's later request then fails (e.g. the record the attacker deleted is gone)
     if any(v == EXPLOITED for v in roles.values()):
         return CHECK_EXPLOITED
+    if any(v == BASELINE_FAILED for v in roles.values()):
+        return CHECK_UNVERIFIED
     if any(v == SUCCEEDED for v in roles.values()):
         return CHECK_SUCCEEDED
     denied = [v for v in roles.values() if v != ALLOWED]

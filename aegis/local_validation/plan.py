@@ -14,6 +14,9 @@ EXPECT = ("allow", "deny")
 METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
 MARKER = re.compile(r"^VULNIX-SYN-[A-Za-z0-9]{8,40}$")
 PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# a parameter is a fixed synthetic identifier, or "seed:<name>": the id of a synthetic record created for this run
+# through the application's own API (resolved from the seed file, whose digest is bound into the evidence)
+VALUE = re.compile(r"(?:seed:[A-Za-z0-9_.-]{1,120}|[A-Za-z0-9_.:-]{1,128})")
 
 
 class PlanError(ValueError):
@@ -95,7 +98,7 @@ def validate(raw: dict) -> dict:
         params = c.get("params") or {}
         if set(PARAM.findall(path)) != set(params):
             raise PlanError(f"check {cid}: every path parameter needs a synthetic value")
-        if any(not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", str(v)) for v in params.values()):
+        if any(not VALUE.fullmatch(str(v)) for v in params.values()):
             raise PlanError(f"check {cid}: parameter values must be simple identifiers")
         marker = c.get("marker")
         if marker is not None and not MARKER.match(str(marker)):
@@ -117,9 +120,21 @@ def validate(raw: dict) -> dict:
         if state is not None:
             if not isinstance(state, dict):
                 raise PlanError(f"check {cid}: state must be an object")
-            _loopback_url(str(state.get("probe", "")))
-            if state.get("probe_auth") not in (None, "emulator-owner"):
-                raise PlanError(f"check {cid}: probe_auth is emulator-owner or absent")
+            if "path" in state:
+                # read the record back through the application itself, as a role of this plan, on the same target
+                sp, spp = str(state.get("path", "")), state.get("params") or {}
+                if not sp.startswith("/") or "://" in sp or ".." in sp or set(PARAM.findall(sp)) != set(spp) \
+                        or any(not VALUE.fullmatch(str(v)) for v in spp.values()) or state.get("as") not in norm_roles \
+                        or state.get("as") == "anonymous" or set(state) - {"path", "params", "as", "watch"} \
+                        or (state.get("watch") is not None and not MARKER.match(str(state["watch"]))):
+                    raise PlanError(f"check {cid}: state reads a target path as a plan role")
+                # what counts as a change: the status (deleted or not) and, for updates, whether the written marker is
+                # there; never the whole body (timestamps and counters change on every read)
+                state = {"path": sp, "params": {k: str(v) for k, v in spp.items()}, "as": state["as"], "watch": state.get("watch")}
+            else:
+                _loopback_url(str(state.get("probe", "")))
+                if state.get("probe_auth") not in (None, "emulator-owner"):
+                    raise PlanError(f"check {cid}: probe_auth is emulator-owner or absent")
         if method not in ("GET", "HEAD") and state is None:
             raise PlanError(f"check {cid}: a changing request needs a state probe of the test database")
         body = c.get("body")
@@ -128,5 +143,14 @@ def validate(raw: dict) -> dict:
         out.append({"id": cid, "kind": kind, "method": method, "path": path, "params": {k: str(v) for k, v in params.items()},
                     "state": state, "marker": marker, "allow_proof": allow_proof, "expect": dict(expect), "body": body, "disposable": bool(c.get("disposable")),
                     "source": c.get("source") if isinstance(c.get("source"), dict) else None})
-    return {"version": 1, "title": str(raw.get("title", ""))[:200], "target": target, "roles": norm_roles, "checks": out,
+    # operations the plan could not cover, kept in the plan (and its digest) so they are reported, never dropped
+    unplanned = raw.get("unplanned") or []
+    if not isinstance(unplanned, list) or len(unplanned) > 2000 or not all(isinstance(u, dict) for u in unplanned):
+        raise PlanError("unplanned must be a list of up to 2000 objects")
+    gaps = [{"method": str(u.get("method", ""))[:10], "path": str(u.get("path", ""))[:300], "reason": str(u.get("reason", ""))[:300]}
+            for u in unplanned]
+    plan = {"version": 1, "title": str(raw.get("title", ""))[:200], "target": target, "roles": norm_roles, "checks": out,
             "environment": str(raw.get("environment", ""))[:200]}
+    if gaps:
+        plan["unplanned"] = gaps
+    return plan

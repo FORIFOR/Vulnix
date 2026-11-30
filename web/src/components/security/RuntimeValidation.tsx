@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getJSON, postJSON } from "@/lib/api";
 import { sourceManifest, type RuntimeReport } from "@/lib/security-graph/graph";
 
 const endpoint = "/api/assets/runtime-validation";
 const btn = "rounded-lg border border-zinc-300 px-3 py-1.5 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800";
 const primary = "rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900";
-type Described = { plan: { title: string; environment: string; checks: { id: string; method: string; path: string }[] }; plan_sha256: string;
+type Described = { plan: { title: string; environment: string; checks: { id: string; method: string; path: string }[];
+  unplanned?: { method: string; path: string; reason: string }[] }; plan_sha256: string;
   source: { sha256: string; files: number; prefix: string }; checked_at: number };
 type Job = { id: string; environment: string; requester: string; status: string; plan_sha256: string; source_sha256: string;
   started_at: number | null; finished_at: number | null; approval: { status: string; decided_by: string | null } | null;
@@ -31,7 +32,9 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
   const job = view?.job;
   const active = !!job && ["waiting", "running", "cancelling"].includes(job.status);
   const env = view?.environments.find((e) => e.id === job?.environment) ?? view?.environments[0];
-  const described = env?.described ?? null;
+  // a failed environment check hides the last description: an unreachable environment is never shown as ready
+  const [envDown, setEnvDown] = useState(false);
+  const described = envDown ? null : env?.described ?? null;
 
   useEffect(() => {
     let disposed = false; let timer: ReturnType<typeof setTimeout>;
@@ -62,8 +65,8 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
 
   const act = async (body: Record<string, unknown>) => {
     setBusy(true); setError("");
-    try { setView({ ...(view as View), ...(await postJSON<View>(endpoint, body)) }); }
-    catch (e) { setError(e instanceof Error ? e.message : "操作できませんでした。"); }
+    try { setView({ ...(view as View), ...(await postJSON<View>(endpoint, body)) }); if (body.action === "describe") setEnvDown(false); }
+    catch (e) { setError(e instanceof Error ? e.message : "操作できませんでした。"); if (body.action === "describe") setEnvDown(true); }
     finally { setBusy(false); }
   };
   const decide = async (decision: "approve" | "reject") => {
@@ -73,6 +76,13 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
     catch (e) { setError(e instanceof Error ? e.message : "承認できませんでした。"); }
     finally { setBusy(false); }
   };
+  // the environment check runs by itself once per folder selection (it only reads the VM: same audit as the button)
+  const checkedFor = useRef<File[] | null>(null);
+  useEffect(() => {
+    if (!view?.may_request || !view.available || !env || active || busy || !files.length || checkedFor.current === files) return;
+    checkedFor.current = files;
+    void act({ action: "describe", environment: env.id });
+  });
   const seconds = useMemo(() => job?.started_at && job.finished_at ? Math.round(job.finished_at - job.started_at) : null, [job]);
 
   if (!view && !error) return null;
@@ -90,6 +100,8 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
           {same ? `隔離環境のコードは、選択したフォルダと一致しています（${described.source.files}ファイル）。`
             : mine ? `隔離環境のコード（${described.source.files}ファイル・${described.source.sha256.slice(0, 12)}…）が、選択したフォルダ（${mine.files}ファイル・${mine.sha256.slice(0, 12)}…）と一致しません。結果は表示しません。`
             : "選択したフォルダのコードと照合しています…"}</p>}
+        {described?.plan.unplanned?.length ? <details className="text-xs"><summary>計画を作れなかった操作 {described.plan.unplanned.length}件（評価から除外せず記録）</summary>
+          <ul className="mt-1 space-y-0.5">{described.plan.unplanned.slice(0, 100).map((u, i) => <li key={i}><code>{u.method} {u.path}</code>：{u.reason}</li>)}</ul></details> : null}
         {job && <p role="status" className="text-xs">状態：{STATUS[job.status] ?? job.status}{job.approval?.decided_by ? ` ／ 承認：${job.approval.decided_by}` : ""}{seconds !== null ? ` ／ 所要 ${seconds}秒` : ""}</p>}
         <div className="flex flex-wrap gap-2">
           <button type="button" className={btn} disabled={busy || active} onClick={() => act({ action: "describe", environment: env.id })}>隔離環境の状態を確認</button>
@@ -108,5 +120,50 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
         <p className="text-xs text-zinc-500">依頼者とは別の承認責任者の承認後に、依頼者が開始します。依頼・開始・停止・結果は監査ログに記録され、緊急停止で実行中の検証も止まります。</p>
       </>}
     </div>
+  );
+}
+
+/**
+ * The approver's side, shown at the top of the page without scanning anything: what is asked (environment, checks,
+ * plan and code digests, requester) and one click to approve or reject. Only a member who may approve and is not the
+ * requester sees it; the server enforces the same.
+ */
+export function RuntimeApprovalRequest() {
+  const [view, setView] = useState<View | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let disposed = false; let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      try { const next = await getJSON<View>(endpoint); if (!disposed) setView(next); } catch { /* not signed in or no environment */ }
+      if (!disposed) timer = setTimeout(read, 5000);
+    };
+    void read();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, []);
+  const job = view?.job;
+  if (!view || !job || job.status !== "waiting" || !view.may_approve || job.requester === view.actor || job.approval?.status !== "pending") return null;
+  const env = view.environments.find((e) => e.id === job.environment);
+  const plan = env?.described?.plan_sha256 === job.plan_sha256 ? env.described : null;
+  const decide = async (decision: "approve" | "reject") => {
+    setBusy(true); setError("");
+    try { await postJSON(`/api/assessments/${view.assessment}/approvals/${job.id}`, { decision }); setView(await getJSON<View>(endpoint)); }
+    catch (e) { setError(e instanceof Error ? e.message : "承認できませんでした。"); }
+    finally { setBusy(false); }
+  };
+  return (
+    <section aria-label="実行時検証の承認依頼" className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-800 dark:bg-amber-950/40">
+      <p className="font-medium">隔離環境での検証の承認依頼（依頼者：{job.requester}）</p>
+      <p className="text-xs">{env?.title ?? job.environment}{plan ? ` ／ ${plan.plan.checks.length}項目` : ""} ／ 計画 {job.plan_sha256.slice(0, 12)}… ／ コード {job.source_sha256.slice(0, 12)}…</p>
+      {plan && <details className="text-xs"><summary>試す要求の一覧</summary>
+        <ul className="mt-1 space-y-0.5">{plan.plan.checks.map((c) => <li key={c.id}><code>{c.method} {c.path}</code></li>)}</ul></details>}
+      <p className="text-xs text-zinc-600 dark:text-zinc-300">合成データだけを使い、外部通信を遮断した環境で実行します。承認は1回限りで、開始は依頼者が行います。</p>
+      {error && <p role="alert" className="text-xs text-red-700 dark:text-red-300">{error}</p>}
+      <div className="flex gap-2">
+        {!plan && <p className="text-xs text-amber-800 dark:text-amber-300">依頼された計画の内容をまだ表示できません。内容を確認できるまで承認できません。</p>}
+        <button type="button" className={primary} disabled={busy || !plan} onClick={() => decide("approve")}>承認する</button>
+        <button type="button" className={btn} disabled={busy} onClick={() => decide("reject")}>却下</button>
+      </div>
+    </section>
   );
 }
