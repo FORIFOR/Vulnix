@@ -162,3 +162,12 @@ async def claim(body: Body, current_user=Depends(get_current_user)):
 ` }]);
   assert.equal(runChecks(g, []).filter((f) => f.rule === "write_before_check").length, 0);
 });
+
+test("a helper that escapes its parameter before building HTML no longer counts as an HTML sink", () => {
+  const files = (prelude) => [
+    { path: "app/html.py", text: `def page(message):\n${prelude}    return HTMLResponse(f"<p>{message}</p>")\n` },
+    { path: "app/routes/cb.py", text: "from app.html import page\n\n@router.get('/cb')\nasync def cb(error_description: str = ''):\n    return page(error_description)\n" },
+  ];
+  assert.equal(runChecks(buildGraph(files("")), []).filter((f) => f.rule === "html_via_helper").length, 1);
+  assert.equal(runChecks(buildGraph(files("    message = html.escape(message)\n")), []).filter((f) => f.rule === "html_via_helper").length, 0);
+});

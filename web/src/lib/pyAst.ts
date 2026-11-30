@@ -99,7 +99,24 @@ export function tokenize(src: string): Tok[] {
       j += close.length;
       const startLine = line;
       let value = "";
-      while (j < n && !src.startsWith(close, j)) {
+      const isF = prefix.includes("f");
+      let depth = 0;   // inside {...} of an f-string, quotes may repeat the outer quote (PEP 701)
+      while (j < n && (depth > 0 || !src.startsWith(close, j))) {
+        if (isF) {
+          const ch = src[j];
+          if (depth === 0 && ch === "{" && src[j + 1] === "{") { value += "{{"; j += 2; continue; }
+          if (depth === 0 && ch === "}" && src[j + 1] === "}") { value += "}}"; j += 2; continue; }
+          if (ch === "{") { depth++; value += ch; j++; continue; }
+          if (ch === "}" && depth > 0) { depth--; value += ch; j++; continue; }
+          if (depth > 0 && (ch === "'" || ch === '"')) {
+            // a string inside the replacement field: copy it whole
+            const iq = src.startsWith(ch.repeat(3), j) ? ch.repeat(3) : ch;
+            let k = j + iq.length;
+            while (k < n && !src.startsWith(iq, k)) { if (src[k] === "\\") k++; if (src[k] === "\n") { if (iq.length === 1) break; line++; } k++; }
+            value += src.slice(j, k + iq.length); j = k + iq.length; continue;
+          }
+          if (depth > 0 && ch === "\n") { if (!triple) { /* unterminated */ } line++; value += ch; j++; continue; }
+        }
         if (src[j] === "\\" && !prefix.includes("r")) { value += src[j] + (src[j + 1] ?? ""); if (src[j + 1] === "\n") line++; j += 2; continue; }
         if (src[j] === "\\" && prefix.includes("r")) { value += src[j] + (src[j + 1] ?? ""); if (src[j + 1] === "\n") line++; j += 2; continue; }
         if (src[j] === "\n") { if (!triple) break; line++; }
@@ -305,7 +322,8 @@ export function parsePython(src: string): Module {
   function targetList(): Expr {
     const line = lineNo();
     const items: Expr[] = [];
-    do { if (at("in") || at("=")) break; items.push(at("*") ? starred() : binary(0)); } while (eat(","));
+    // `for a, *rest in xs`: the starred target must stop before `in`, so it takes no comparison
+    do { if (at("in") || at("=")) break; if (at("*")) { const sl = lineNo(); p++; items.push({ k: "Star", value: binary(0), double: false, line: sl }); } else items.push(binary(0)); } while (eat(","));
     return items.length === 1 ? items[0] : { k: "Seq", kind: "tuple", elts: items, line };
   }
   function atom(): Expr {

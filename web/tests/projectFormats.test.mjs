@@ -22,7 +22,7 @@ const pyAst = source("pyAst", {});
 const pyGraph = source("pyGraph", { "./pyAst": pyAst });
 const pyChecks = source("pyChecks", { "./pyAst": pyAst, "./pyGraph": pyGraph });
 const { scanProject, limits, classifyPath } = await import(source("projectDefense", {
-  "./quickDefense": quick, "./projectPackages": packages, "./runtimePlan": source("runtimePlan", {}), "./pythonFlow": flow, "./fixPatch": source("fixPatch", { "./pythonFlow": flow }), "./pythonApp": source("pythonApp", {}), "./pyAst": pyAst, "./pyGraph": pyGraph, "./pyChecks": pyChecks, typescript: import.meta.resolve("typescript"),
+  "./quickDefense": quick, "./projectPackages": packages, "./runtimePlan": source("runtimePlan", {}), "./pythonFlow": flow, "./fixPatch": source("fixPatch", { "./pythonFlow": flow }), "./pythonApp": source("pythonApp", {}), "./pyAst": pyAst, "./pyGraph": pyGraph, "./pyChecks": pyChecks, "./pyTaint": source("pyTaint", { "./pyAst": pyAst }), "./pyRules": source("pyRules", { "./pyAst": pyAst }), typescript: import.meta.resolve("typescript"),
   yaml: import.meta.resolve("yaml"),
 }));
 const fixture = (path, contents) => ({ path: `project/${path}`, file: new File([contents], path.split("/").at(-1)) });

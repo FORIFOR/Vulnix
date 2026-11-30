@@ -114,8 +114,10 @@ function routesOf(file: PyFile, lines: string[]): Route[] {
 
 /** Type aliases that carry an auth dependency: `CurrentUser = Annotated[User, Depends(get_current_user)]`. */
 const authAliases = new Set<string>();
+/** Names of project functions that refuse requests (401/403) after checking a credential; set per scan. */
+const authBehavior = new Set<string>();
 const hasAuthDependency = (text: string) =>
-  [...text.matchAll(/\b(?:Depends|Security)\s*\(\s*([\w.]+)/g)].some((m) => AUTH_NAME.test(m[1]))
+  [...text.matchAll(/\b(?:Depends|Security)\s*\(\s*([\w.]+)/g)].some((m) => AUTH_NAME.test(m[1]) || authBehavior.has(m[1].split(".").pop()!))
   || [...text.matchAll(/:\s*([A-Z]\w*)\b/g)].some((m) => authAliases.has(m[1]));
 
 /** `<module>.<router>` / `<router>` names included with an auth dependency, plus router prefixes. */
@@ -150,8 +152,10 @@ export type OwnershipProof = (path: string, line: number) => boolean | undefined
 /** Whether the route (or project code it calls) verifies a signature: "verified", "opaque" (hands the request to code that could not be resolved), "none". */
 export type VerifyProof = (path: string, line: number) => "verified" | "opaque" | "none" | undefined;
 
-export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verifies?: VerifyProof): { findings: AppFinding[]; routes: number; unauthenticated: number } {
+export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verifies?: VerifyProof, authFunctions?: Set<string>): { findings: AppFinding[]; routes: number; unauthenticated: number } {
   const findings: AppFinding[] = [];
+  authBehavior.clear();
+  for (const n of authFunctions ?? []) authBehavior.add(n);
   const cleanedFiles = new Map(files.map((f) => [f.path, cleaned(f.text)]));
   const all = files.map((f) => cleanedFiles.get(f.path)!.join("\n"));
   authAliases.clear();
@@ -228,7 +232,9 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verif
       const loc = { path: route.path, line: route.line };
       if (!authed) {
         unauthCount++;
-        const isSensitive = sensitive(full) || sensitive(route.func);
+        // sign-in, sign-up and recovery endpoints must be reachable without a session
+        const authFlow = /(?:^|[/_-])(?:login|logout|signin|sign-in|signup|sign-up|register|password[-_]?reset|reset[-_]?password|forgot|verify[-_]?email|confirm|activate|token|refresh|oauth|callback|sso|magic[-_]?link|invite|accept)(?:$|[/_-])/i.test(full + " " + route.func);
+        const isSensitive = !authFlow && (sensitive(full) || sensitive(route.func));
         const writes = route.method !== "GET" && WRITES.test(route.body);
         const isHook = /webhook|callback|notify|notification|events?\b|rtdn|ipn/i.test(full + " " + route.func);
         // the credential is a token the request carries (pairing, exchange, invite, unlock ...)
@@ -267,6 +273,7 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verif
       // IDOR: an id from the request selects a record, and nothing compares it with the caller
       // an admin-only route may read anyone's record by design
       const adminOnly = /\b(?:Depends|Security)\s*\(\s*[\w.]*admin\w*/i.test(route.decorator + route.params)
+        || /\b(?:Depends|Security)\s*\(\s*[\w.]*(?:role|permission|perm)\w*\s*\([^)]{0,200}?\b\w{0,40}(?:admin|superuser|root|platform)/i.test(route.decorator + route.params)
         || routerAdmin.get(route.router) === true;
       if (authed && !adminOnly) {
         const ids = [...route.params.matchAll(/(\w+)\s*:\s*(?:str|int|UUID|uuid\.UUID)\b/g)].map((m) => m[1]).filter((n) => ID_NAME.test(n))
@@ -398,6 +405,17 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verif
   }
 
   // keep the most important unauthenticated routes first, and the list bounded
+  // one root cause: the application has no authentication at all. Then every "public route, check
+  // the intent" row says the same thing; report it once instead of once per route.
+  const publicRows = unauthRows.filter((r) => r.title === "認証のない公開ルート（意図した公開か確認）");
+  if (routeCount > 0 && unauthCount === routeCount && publicRows.length > 1) {
+    const first = publicRows[0];
+    const rest = unauthRows.filter((r) => !publicRows.includes(r));
+    unauthRows.length = 0;
+    unauthRows.push(...rest, { ...first, title: "アプリにログイン・認証の仕組みが見当たらない（すべてのルートが公開）",
+      evidence: `${routeCount}件のルートのどれにも認証の依存関係・検証が見つかりません（${publicRows.slice(0, 5).map((r) => `${r.path}:${r.line}`).join("、")} など）。公開を意図したアプリでなければ、ログインと権限の確認を追加してください（静的解析）。`,
+      fix: "ログイン（セッション・トークン）を導入し、公開する必要のないルートに認証の依存関係を付ける。" });
+  }
   unauthRows.sort((a, b) => (a.status === b.status ? 0 : a.status === "action" ? -1 : 1));
   findings.push(...unauthRows.slice(0, 80));
   return { findings: findings.slice(0, 200), routes: routeCount, unauthenticated: unauthCount };

@@ -46,6 +46,8 @@ export type Graph = {
   unparsed: number;
   /** where statements could not be parsed (the analyses saw nothing there) */
   unparsedAt: { path: string; line: number }[];
+  /** every file with at least one statement that could not be parsed */
+  unparsedFiles: Set<string>;
 };
 
 const SINKS: [RegExp, SinkKind][] = [
@@ -66,12 +68,31 @@ function moduleName(path: string) {
 }
 
 /** Names bound in a function body that come from the given parameter indexes (simple def-use). */
+const taintMemo = new WeakMap<Fn, Map<string, Set<string>>>();
 function taintedNames(fn: Fn, seed: Set<number>): Set<string> {
+  // depends only on the function body and the seed: computed once
+  const key = [...seed].sort().join(",");
+  let memo = taintMemo.get(fn);
+  if (!memo) { memo = new Map(); taintMemo.set(fn, memo); }
+  const hit = memo.get(key);
+  if (hit) return hit;
+  const result = taintedNamesUncached(fn, seed);
+  memo.set(key, result);
+  return result;
+}
+function taintedNamesUncached(fn: Fn, seed: Set<number>): Set<string> {
   const names = new Set([...seed].map((i) => fn.params[i]?.name).filter(Boolean) as string[]);
+  const killed = new Set<string>();
   for (let round = 0; round < 4; round++) {
     const before = names.size;
     for (const s of walkStmts(fn.def.body)) {
-      if (s.k === "Assign" && mentions(s.value, names)) for (const t of s.targets) for (const n of boundNames(t)) names.add(n);
+      // x = html.escape(x) / quote(x) / int(x): the value no longer carries raw input
+      // x = int(x): no longer raw input for any sink (html.escape is handled per sink, see escapedNames)
+      if (s.k === "Assign" && s.value.k === "Call" && /^(?:int|float|bool|len|uuid\.UUID|UUID)$/.test(dotted(s.value.func) ?? "")) {
+        for (const t of s.targets) for (const n of boundNames(t)) { names.delete(n); killed.add(n); }
+        continue;
+      }
+      if (s.k === "Assign" && mentions(s.value, names)) for (const t of s.targets) for (const n of boundNames(t)) { killed.delete(n); names.add(n); }
       if (s.k === "For" && mentions(s.iter, names)) for (const n of boundNames(s.target)) names.add(n);
       if (s.k === "With") for (const it of s.items) if (it.as && mentions(it.expr, names)) for (const n of boundNames(it.as)) names.add(n);
     }
@@ -101,10 +122,12 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
   const instances = new Map<string, string>();   // "module:var" -> class name
   let unparsed = 0;
   const unparsedAt: { path: string; line: number }[] = [];
+  const unparsedFiles = new Set<string>();
   for (const f of files) {
     const ast = parsePython(f.text);
     unparsed += ast.errors;
-    if (ast.errors) for (const st of walkStmts(ast.body)) if (st.k === "Unparsed" && unparsedAt.length < 200) unparsedAt.push({ path: f.path, line: st.line });
+    if (ast.errors) unparsedFiles.add(f.path);
+    if (ast.errors) for (const st of walkStmts(ast.body, true)) if (st.k === "Unparsed" && unparsedAt.length < 200) unparsedAt.push({ path: f.path, line: st.line });
     const consts = new Map<string, string>();
     for (const s of ast.body) if (s.k === "Assign" && s.targets.length === 1 && s.targets[0].k === "Name" && s.value.k === "Const" && typeof s.value.value === "string")
       consts.set(s.targets[0].id, s.value.value);
@@ -142,6 +165,15 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
         for (const n of s.names) table.set(n.as ?? n.name, modules.has(`${base}.${n.name}`) ? `${base}.${n.name}` : `${base}:${n.name}`);
       }
     }
+    // `import libuser` in an app run from its own folder: the module is a sibling (bad.libuser), or unique by name
+    const fix = (target: string) => {
+      const [m, n] = target.split(":");
+      if (modules.has(m)) return target;
+      const sibling = [...pkg, m].join(".");
+      const found = modules.has(sibling) ? sibling : (() => { const c = [...modules.keys()].filter((k) => k === m || k.endsWith(`.${m}`)); return c.length === 1 ? c[0] : null; })();
+      return found ? (n !== undefined ? `${found}:${n}` : found) : target;
+    };
+    for (const [k, v] of table) table.set(k, fix(v));
     imports.set(mod, table);
   }
   const constOf = (path: string, e: Expr | null | undefined): string | null => {
@@ -179,11 +211,16 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
         const inst = target?.includes(":") ? target : `${mod}:${f.value.id}`;
         const cls = instances.get(inst);
         if (cls) return fns.get(`${inst.split(":")[0]}:${cls}.${f.attr}`) ?? null;
+        // ClassName.method(...) on a class of this module or an imported one
+        const [cm, cn] = inst.split(":");
+        const method = fns.get(`${cm}:${cn}.${f.attr}`);
+        if (method) return method;
       }
     }
     return null;
   };
 
+  const callInfo = new WeakMap<Fn, { kinds: SinkKind[]; argNames: Set<string>[]; allNames: Set<string>; callee: Fn | null; offset: number }[]>();
   // summaries, bottom-up with a few rounds for recursion
   const summaries = new Map<string, Summary>();
   for (const fn of fns.values()) summaries.set(fn.id, { returnsFrom: new Set(), tupleReturn: false, sinks: new Map(), checksOwner: new Set(),
@@ -214,20 +251,36 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
       return false;
     };
     sum.tupleReturn = returns.length > 0 && returns.every((r) => isTuple(r.value));
-    for (let i = 0; i < fn.params.length; i++) {
-      const names = taintedNames(fn, new Set([i]));
-      if (returns.some((r) => mentions(r.value, names))) sum.returnsFrom.add(i);
-      // sinks reached directly or through a callee
+    // per call, computed once: which sink kinds its name matches, the names in each argument, the callee
+    let info = callInfo.get(fn);
+    if (!info) {
+      info = [];
       for (const e of walkExprs(fn.def.body)) {
         if (e.k !== "Call") continue;
         const name = dotted(e.func) ?? "";
-        const args = [...e.args, ...e.kw.map((k) => k.value)];
-        for (const [re, kind] of SINKS) if (re.test(name) && args.some((a) => mentions(a, names))) addSink(sum, i, kind);
+        const kinds = SINKS.filter(([re]) => re.test(name)).map(([, k]) => k);
+        const argNames = e.args.map((a) => new Set([...walkExprs(a)].filter((x) => x.k === "Name").map((x) => (x as { id: string }).id)));
+        const allNames = new Set([...argNames.flatMap((x) => [...x]), ...e.kw.flatMap((k) => [...walkExprs(k.value)].filter((x) => x.k === "Name").map((x) => (x as { id: string }).id))]);
         const callee = resolve(fn, fn.path, e);
-        if (callee) {
-          const cs = summaries.get(callee.id)!;
-          e.args.forEach((a, j) => { const idx = j + (callee.cls && callee.params[0]?.name === "self" ? 1 : 0);
-            if (mentions(a, names)) for (const k of cs.sinks.get(idx) ?? []) addSink(sum, i, k); });
+        info.push({ kinds, argNames, allNames, callee, offset: callee && callee.cls && callee.params[0]?.name === "self" ? 1 : 0 });
+      }
+      callInfo.set(fn, info);
+    }
+    const retNames = returns.map((r) => new Set([...walkExprs(r.value)].filter((x) => x.k === "Name").map((x) => (x as { id: string }).id)));
+    const meets = (a: Set<string>, b: Set<string>) => { for (const x of a) if (b.has(x)) return true; return false; };
+    // names re-assigned from an HTML escape: safe for the html sink only
+    const escaped = new Set<string>();
+    for (const st of walkStmts(fn.def.body)) if (st.k === "Assign" && st.value.k === "Call" && /(?:^|\.)(?:escape|escape_html|conditional_escape|xhtml_escape|clean)$/.test(dotted(st.value.func) ?? ""))
+      for (const t of st.targets) for (const n of boundNames(t)) escaped.add(n);
+    for (let i = 0; i < fn.params.length; i++) {
+      const names = taintedNames(fn, new Set([i]));
+      if (retNames.some((r) => meets(r, names))) sum.returnsFrom.add(i);
+      // sinks reached directly or through a callee
+      for (const ci of info) {
+        if (ci.kinds.length && meets(ci.allNames, names)) for (const k of ci.kinds) if (k !== "html" || meets(ci.allNames, new Set([...names].filter((n) => !escaped.has(n))))) addSink(sum, i, k);
+        if (ci.callee) {
+          const cs = summaries.get(ci.callee.id)!;
+          if (cs.sinks.size) ci.argNames.forEach((a, j) => { if (meets(a, names)) for (const k of cs.sinks.get(j + ci.offset) ?? []) addSink(sum, i, k); });
         }
       }
     }
@@ -249,13 +302,20 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
           || (!equal && allowsThenRefuses === false && isRefusal(s.body));
         const sides = [c.left, ...c.rights];
         const hasIdentity = sides.some((x) => mentions(x, identityNames) || /\b(?:current_user|user|caller|identity)\.(?:uid|id|account_?id|accountId|org_?id)\b/.test(exprText(x)));
-        const hasRecord = sides.some((x) => recordField(x) || mentions(x, recordVars));
+        // the record side: an owner-like field, a value read from a record, or the requested id itself
+        // (if region_id not in allowed_regions_of(user): raise)
+        const paramNames = new Set(fn.params.filter((_, i) => !identity.has(i)).map((p) => p.name));
+        const hasRecord = sides.some((x) => recordField(x) || mentions(x, recordVars) || (mentions(x, paramNames) && !mentions(x, identityNames)));
         if (hasIdentity && hasRecord && refuses) {
           sum.checksAnyOwner = true;
           fn.params.forEach((p, i) => { if (sides.some((x) => mentions(x, taintedNames(fn, new Set([i])))) && !identity.has(i)) sum.checksOwner.add(i); });
         }
       }
     }
+    // a query narrowed to the caller: .filter(Model.owner_id == user.id) / .filter_by(user=current_user) / .where(...)
+    if (identityNames.size) for (const e of walkExprs(fn.def.body))
+      if (e.k === "Call" && e.func.k === "Attr" && /^(?:filter|filter_by|where|get_object_or_404|get_or_404|in_)$/.test(e.func.attr)
+          && [...e.args, ...e.kw.map((k) => k.value)].some((a) => mentions(a, identityNames) || /\b(?:current_user|request\.user|self\.request\.user|user)\.(?:id|pk|uid|account_id|org_id|organization_id|tenant_id|company_id)\b/.test(exprText(a)))) sum.checksAnyOwner = true;
     // a callee that proves the check counts too
     for (const e of walkExprs(fn.def.body)) {
       if (e.k !== "Call") continue;
@@ -301,7 +361,7 @@ export function buildGraph(files: { path: string; text: string }[]): Graph {
     }
     return null;
   }
-  return { modules, fns, byPath, summaries, resolve, constOf, unparsed, unparsedAt };
+  return { modules, fns, byPath, summaries, resolve, constOf, unparsed, unparsedAt, unparsedFiles };
 }
 
 /** A compact source-like text of an expression (names and attributes only), for patterns. */

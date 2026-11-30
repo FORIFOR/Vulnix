@@ -392,7 +392,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
           言語 {report.languages.join("・") || "不明"} ／ フレームワーク {report.frameworks.join("・") || "不明"} ／ ロック形式 {report.lockKinds}種 ／ 照合対象の固定依存関係 {report.packageCount}件。
         </p>}
         {report && <ul className="list-inside list-disc space-y-1 text-sm" aria-label="検査の内訳">
-          <li>データフローを解析したJavaScript・TypeScript {report.coverage.source - (report.coverage.pythonFlow ?? 0)}件、Python（同じ関数内） {report.coverage.pythonFlow ?? 0}件。共通検査のみのソース {report.coverage.noSourceRules}件。</li>
+          <li>データフローを解析したJavaScript・TypeScript {report.coverage.source - (report.coverage.pythonFlow ?? 0)}件、Python（関数・ファイルをまたいで追跡） {report.coverage.pythonFlow ?? 0}件{report.coverage.pythonUnparsed ? `（解析できなかった文 ${report.coverage.pythonUnparsed}か所は未確認）` : ""}。共通検査のみのソース {report.coverage.noSourceRules}件。</li>
           <li>固定版を照合した依存資料 {report.coverage.packageFiles}件。固定版不明のPython依存指定 {report.coverage.unresolvedDependencies}行。構文・記法で読むことができなかった設定 {report.coverage.parseFailed}件。</li>
           <li>今回の照合候補はOSV {report.coverage.osvAdvisories}件、NVD {report.coverage.nvdAdvisories}件。カタログ全体の収録件数は上の取得状況で確認できます。</li>
         </ul>}
@@ -401,7 +401,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
           <ul>{report.incomplete.map(({ path, reason }) => <li key={path}><bdi>{path}</bdi> ／ {reason}</li>)}</ul>
         </details>}
         <p className="text-sm">{report?.coverage.pythonRoutes
-          ? `Python の Web ルート ${report.coverage.pythonRoutes}件を、ファイルをまたいで（ルーター・登録時の依存関係・認証用の関数・所有者の確認）解析しました。認証が見つからないルートは ${report.coverage.pythonUnauthenticated}件です。呼び出した関数の中身までは追っていないため、関数の中で確認している場合も「確認が見つからない」と表示されることがあります。`
+          ? `Python の Web ルート ${report.coverage.pythonRoutes}件を、ファイルをまたいで（ルーター・登録時の依存関係・認証用の関数・所有者の確認）解析しました。認証が見つからないルートは ${report.coverage.pythonUnauthenticated}件です。呼び出した関数の中身は、プロジェクト内で呼び出し先を特定できたものだけ追跡しています。外部ライブラリや動的な呼び出しの先で確認している場合は「確認が見つからない」と表示されることがあります。`
           : "ファイルをまたぐソース解析は対象外です。"}</p>
         {previous && mode === "local" && <ScanComparison previous={previous} current={visible} />}
         {report?.catalogIncomplete && <p role="alert">公式カタログを最後まで照合できませんでした。照合上限・時間上限または保存領域を確認してください。</p>}

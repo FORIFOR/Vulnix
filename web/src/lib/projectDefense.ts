@@ -7,6 +7,8 @@ import { generateFixes } from "./fixPatch";
 import { analyzePythonApp, RULE_SEVERITY } from "./pythonApp";
 import { buildGraph } from "./pyGraph";
 import { runChecks } from "./pyChecks";
+import { analyzeTaint, type TaintKind } from "./pyTaint";
+import { runRules } from "./pyRules";
 
 // fix methods checked on the sample apps with real Flask (tests/fixtures/fix_eval, CI web job)
 const SAMPLE_VERIFIED = new Set(["redirect", "path", "sql", "command", "xss"]);
@@ -47,6 +49,8 @@ export function classifyPath(path: string) {
   if (parts.slice(1).some((part) => /^(?:_zip-source|third_party|vendored)$/i.test(part))) return null;
   if ((source.test(name) || artifact.test(name)) && parts.slice(1).some((part) => /^(?:docs?|examples?)$/i.test(part))) return null;
   if (sbomName.test(name) || artifact.test(name) || /\.(?:ya?ml|tf\.json|tf)$/i.test(name) || /^(?:firestore|storage)\.rules$/i.test(name)) return { name, priority: 0 };
+  // server-side templates (Jinja2, Django, Mako): read for escaping that is turned off
+  if (/\.(?:html?|jinja2?|j2|djhtml|mako|tmpl)$/i.test(name) && parts.slice(1).some((part) => /^templates?$/i.test(part))) return { name, priority: 0 };
   if (source.test(name)) return { name, priority: /auth|access|db|sql|xml|render|route|handler|webhook|session|middleware/i.test(name) ? 1 : 2 };
   return null;
 }
@@ -63,9 +67,28 @@ const PYTHON_FLOW: Record<PythonFlowKind, [string, string]> = {
   redirect: ["外部入力からリダイレクト先", "リダイレクト先は相対パスか許可したホストに限定する。"],
 };
 
+const TAINT_TITLE: Record<TaintKind, [string, string]> = {
+  ...PYTHON_FLOW,
+  argument: ["外部入力がコマンドの引数に入る（引数インジェクション）", "引数は許可した値だけに限り、利用者の値の前に \"--\" を置いてオプションとして解釈されないようにする。"],
+  xxe: ["外部入力のXMLを外部実体を有効にしたまま解析（XXE）", "defusedxml を使うか、lxml では resolve_entities=False・no_network=True のパーサーで解析する。"],
+  nosql: ["外部入力からNoSQLの検索条件（NoSQLインジェクション）", "検索条件は固定の形で組み立て、利用者の値は文字列などの型を確かめてから値としてだけ渡す（$where や演算子を受け付けない）。"],
+  ldap: ["外部入力からLDAP検索フィルター（LDAPインジェクション）", "ldap.filter.escape_filter_chars などでエスケープしてからフィルターに入れる。"],
+  xpath: ["外部入力からXPath式（XPathインジェクション）", "XPath の変数（パラメーター）として渡し、式の文字列に連結しない。"],
+  trust: ["外部入力をそのままセッションに保存（信頼境界の違反）", "セッションには検証済みの値だけを保存し、利用者が送った値は検証してから使う。"],
+};
+
 function* walkCalls(fn: { def: { body: unknown[] } }) {
   for (const e of walkExprs(fn.def.body as never)) if (e.k === "Call") yield e;
 }
+const TAINT_SEVERITY: Record<TaintKind, "HIGH" | "MEDIUM" | "LOW"> = {
+  sql: "HIGH", command: "HIGH", code: "HIGH", template: "HIGH", deserialize: "HIGH", path: "HIGH", xxe: "HIGH", nosql: "HIGH", ldap: "MEDIUM", xpath: "MEDIUM",
+  ssrf: "MEDIUM", xss: "MEDIUM", redirect: "MEDIUM", argument: "MEDIUM", trust: "LOW",
+};
+const RULE_SEVERITY_PY: Record<string, "HIGH" | "MEDIUM" | "LOW"> = {
+  hardcoded_secret: "HIGH", debug: "MEDIUM", jwt: "HIGH", tls_verify: "MEDIUM", mass_assignment: "HIGH", client_authz: "HIGH", plaintext_password: "HIGH",
+  weak_hash: "MEDIUM", weak_random: "MEDIUM", weak_crypto: "MEDIUM", insecure_cookie: "MEDIUM", csrf: "MEDIUM", cors: "HIGH", upload: "HIGH", template_safe: "MEDIUM",
+  error_detail: "LOW", sensitive_log: "MEDIUM", headers: "LOW", business_logic: "HIGH", csv_injection: "LOW", rate_limit: "MEDIUM", user_enum: "LOW", plaintext_storage: "MEDIUM", csrf_get: "MEDIUM",
+};
 const CHECK_SEVERITY: Record<string, "HIGH" | "MEDIUM" | "LOW"> = {
   tuple_truthiness: "HIGH", html_via_helper: "MEDIUM", check_then_act: "LOW", write_before_check: "HIGH", field_mismatch: "LOW",
   cross_tenant_target: "HIGH", stored_path_signed_url: "MEDIUM", verify_bypass: "HIGH", oauth_state: "MEDIUM", oauth_token_in_query: "MEDIUM",
@@ -587,6 +610,9 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   // every Python source, for the checks that need the whole project (routes, auth, ownership)
   const pythonSources: { path: string; text: string }[] = [];
   const rulesFiles: { path: string; text: string }[] = [];
+  const templateFiles: { path: string; text: string }[] = [];
+  // per-function flow rows wait for the inter-procedural taint result (which has the guards and constants)
+  const pendingFlowRows: { row: Result; kind: PythonFlowKind; path: string; line: number }[] = [];
   let unreadable = 0;
   let read = 0;
   let batchBytes = 0;
@@ -627,6 +653,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       continue;
     }
     if (/\.rules$/i.test(name)) { rulesFiles.push({ path, text: content }); continue; }
+    if (/\.(?:html?|jinja2?|j2|djhtml|mako|tmpl)$/i.test(name)) { templateFiles.push({ path, text: content }); continue; }
     const notParsed = (reason: string) => {
       unsupported++;
       if (incomplete.length < 100) incomplete.push({ path, reason });
@@ -709,7 +736,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       if (flows.length === 20) skippedRules++;
       // minimal fix candidates (a diff to review; the project itself is never written)
       const fixes = flows.length ? generateFixes(path, content) : [];
-      addRows(...flows.map((flow) => ({
+      const flowRows = flows.map((flow) => ({
         ...(() => {
           const fix = fixes.find((f) => f.ok && f.finding.line === flow.line && f.finding.kind === flow.kind);
           if (!fix || !fix.ok) return {};
@@ -724,7 +751,8 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
             : `ソースの${flow.line}行目。関数 ${flow.func} の中で、要求データが ${flow.sink} に渡る経路を静的に確認しました（同じ関数内の追跡。実行時の到達性・入力検証は未確認）。`,
           PYTHON_FLOW[flow.kind][1]),
         location: { path, line: flow.line },
-      })));
+      }));
+      pendingFlowRows.push(...flowRows.map((row, i) => ({ row, kind: flows[i].kind, path, line: flows[i].line })));
     } else if (priority > 0 && !/^[cm]?[jt]sx?$/i.test(ext)) {
       coverage.noSourceRules++;
       notParsed("この言語にはデータフロー検査がない（共通検査のみ）");
@@ -886,8 +914,65 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
     };
     const verifyByLine = new Map<string, "verified" | "opaque" | "none">();
     for (const fn of graph.fns.values()) verifyByLine.set(`${fn.path}:${fn.def.line}`, verifyOf(fn, 3, new Set()));
-    const app = analyzePythonApp(pythonSources, (path, line) => byLine.get(`${path}:${line}`), (path, line) => verifyByLine.get(`${path}:${line}`));
-    const deep = runChecks(graph, [...pythonSources, ...rulesFiles]);
+    // dependencies that authenticate by what they do: check a header / cookie / token / session, refuse with 401/403
+    const authFunctions = new Set<string>();
+    for (const fn of graph.fns.values()) {
+      const body = fn.def.body;
+      const refuses = [...walkExprs(body)].some((e) => e.k === "Call" && /(?:^|\.)(?:HTTPException|abort|PermissionDenied|NotAuthenticated|AuthenticationFailed|Forbidden|Unauthorized)$/.test(dotted(e.func) ?? "")
+        && (!/HTTPException|abort/.test(dotted(e.func) ?? "") || [...e.args, ...e.kw.map((k) => k.value)].some((a) => /^(?:401|403)$/.test(String(a.k === "Const" ? a.value : "")) || /HTTP_40[13]|UNAUTHORIZED|FORBIDDEN/.test(dotted(a) ?? ""))));
+      const credential = [...walkExprs(body)].some((e) => (e.k === "Attr" && /^(?:headers|cookies|session|authorization|credentials|token|api_key|user)$/i.test(e.attr))
+        || (e.k === "Const" && typeof e.value === "string" && /^(?:authorization|x-[\w-]*(?:token|key|auth)[\w-]*|cookie|bearer)$/i.test(e.value)));
+      if (refuses && credential) authFunctions.add(fn.name);
+    }
+    const app = analyzePythonApp(pythonSources, (path, line) => byLine.get(`${path}:${line}`), (path, line) => verifyByLine.get(`${path}:${line}`), authFunctions);
+    // inter-procedural taint decides; a per-function flow row is kept where the taint analysis agrees
+    // (same file, kind, nearby line) or could not read the file
+    // an analysis layer that fails on one hostile file must not stop the scan: it is reported as 未確認
+    const guarded = <T,>(label: string, fallback: T, run: () => T): T => {
+      try { return run(); } catch {
+        addRows({ ...item("Code", `解析の一部を完了できなかった（${label}）`, "unknown", `${label}の解析中にエラーが起きたため、この解析による指摘は表示されていません。問題が「ない」とは言えません。`, "フォルダを分けて診断し直すか、該当の解析が対象とするコードを目視で確認してください。") });
+        return fallback;
+      }
+    };
+    const taintRun = guarded("関数・ファイルをまたぐデータの流れ", { findings: [], converged: true }, () => analyzeTaint(graph));
+    const taint = taintRun.findings;
+    if (!taintRun.converged) addRows({ ...item("Code", "データの流れの解析が上限に達した（一部未確認）", "unknown", "関数の呼び出しが深く、関数をまたぐ解析が規定の回数で収束しませんでした。深い呼び出しの先にある問題は表示されていない可能性があります。", "呼び出しの深い処理を目視で確認してください。") });
+    const unparsedFiles = graph.unparsedFiles;
+    for (const p of pendingFlowRows)
+      if (unparsedFiles.has(p.path) || taint.some((f) => f.path === p.path && f.kind === p.kind && Math.abs(f.line - p.line) <= 2)) addRows(p.row);
+    const flowSeen = new Set(rows.filter((r) => r.category === "Code" && r.location).map((r) => `${r.location!.path}:${r.location!.line}:${r.title}`));
+    for (const f of taint) {
+      const [title, fix] = TAINT_TITLE[f.kind];
+      if (flowSeen.has(`${f.path}:${f.line}:${title}`)) continue;
+      flowSeen.add(`${f.path}:${f.line}:${title}`);
+      addRows({ ...item("Code", title, f.kind === "argument" ? "unknown" : "action",
+        f.entry
+          ? `ソースの${f.line}行目（関数 ${f.func}）の ${f.sink} に、要求データが届きます。データは ${f.entry.path}:${f.entry.line} の ${f.entry.func}() で受け取られ、${f.via.join("() → ")}() を経由します。関数・ファイルをまたいだ経路を静的に確認しました（実行時の到達性は未確認）。`
+          : f.via.length
+          ? `ソースの${f.line}行目。関数 ${f.func} の中で、要求データが ${f.via.join("() → ")}() を経由して ${f.sink} に渡る経路を、関数・ファイルをまたいで静的に確認しました（実行時の到達性は未確認）。`
+          : `ソースの${f.line}行目。関数 ${f.func} の中で、要求データが ${f.sink} に渡る経路を静的に確認しました（実行時の到達性は未確認）。`,
+        fix), severity: TAINT_SEVERITY[f.kind], location: { path: f.path, line: f.line }, ...(isTestPath(f.path) ? { testCode: true } : {}) });
+    }
+    for (const f of guarded("設定・暗号・要求処理の規則", [] as ReturnType<typeof runRules>, () => runRules(graph, pythonSources))) addRows({ ...item("Code", f.title, f.status, f.evidence, f.fix), severity: RULE_SEVERITY_PY[f.rule],
+      ...(f.fixCode ? { fixCode: f.fixCode } : {}), location: { path: f.path, line: f.line }, ...(isTestPath(f.path) ? { testCode: true } : {}) });
+    // templates: escaping turned off for a variable ({{ x|safe }}, autoescape off, Mako's | n)
+    for (const t of templateFiles) {
+      const lines = t.text.split("\n");
+      let off = false;
+      lines.forEach((line, i) => {
+        if (/\{%-?\s*autoescape\s+(?:false|off)\s*-?%\}/i.test(line)) off = true;
+        if (/\{%-?\s*endautoescape/i.test(line)) off = false;
+        if (line.length > 4000) return;
+        // identifiers only (a quoted literal is never captured, so a value is never shown)
+        const m = /\{\{-?[ \t]{0,10}([A-Za-z_][\w.]{0,80})[^}]{0,200}?\|[ \t]{0,10}safe\b|\$\{[ \t]{0,10}([A-Za-z_][\w.]{0,80})[ \t]{0,10}\|[ \t]{0,10}n\b|\{\{\{[ \t]{0,10}([A-Za-z_][\w.]{0,80})/.exec(line) ?? (off && /\{\{[ \t]{0,10}([A-Za-z_][\w.]{0,80})/.exec(line));
+        if (!m) return;
+        const v = m[1] ?? m[2] ?? m[3];
+        addRows({ ...item("Code", "テンプレートでエスケープを無効化して変数を出力（XSS）", "unknown",
+          `${t.path} の ${i + 1}行目で、変数 ${v} を自動エスケープなし（|safe・autoescape off など）で出力しています。値に利用者が入力した内容（投稿・プロフィール・URLのパラメーター）が含まれると、スクリプトが実行されます（テンプレートの静的解析。値の出どころは未確認）。`,
+          "|safe・autoescape off を外す。HTML を許可する必要があるなら、保存前に bleach などで許可したタグだけに絞る。"), location: { path: t.path, line: i + 1 } });
+      });
+    }
+    const deep = guarded("認可・状態遷移の検査", [] as ReturnType<typeof runChecks>, () => runChecks(graph, [...pythonSources, ...rulesFiles]));
     addRows(...deep.map((f) => ({
       ...item("Code", f.title, f.status, f.evidence, f.fix),
       ...(f.fixCode ? { fixCode: f.fixCode } : {}),
