@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getJSON, postJSON } from "@/lib/api";
 import { sourceManifest, type RuntimeReport } from "@/lib/security-graph/graph";
+import { RuntimeResults, type RuntimeRun } from "./RuntimeResults";
 
 const endpoint = "/api/assets/runtime-validation";
 const btn = "rounded-lg border border-zinc-300 px-3 py-1.5 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800";
@@ -12,9 +13,9 @@ type Described = { plan: { title: string; environment: string; checks: { id: str
   source: { sha256: string; files: number; prefix: string }; checked_at: number };
 type Job = { id: string; environment: string; requester: string; status: string; plan_sha256: string; source_sha256: string;
   started_at: number | null; finished_at: number | null; approval: { status: string; decided_by: string | null } | null;
-  receipt: { run_id: string; receipt_sha256: string; approved_by: string; result: RuntimeReport } | null };
+  receipt: { run_id: string; receipt_sha256: string; approved_by: string; result: RuntimeRun } | null };
 type View = { actor: string; assessment: string; available: boolean; may_approve: boolean; may_request: boolean;
-  environments: { id: string; title: string; described: Described | null }[]; job: Job | null };
+  environments: { id: string; title: string; source_prefix?: string; described: Described | null }[]; job: Job | null };
 const STATUS: Record<string, string> = { waiting: "承認待ち（別の承認責任者が承認します）", running: "隔離環境で検証中", cancelling: "停止・回収中",
   cancelled: "停止しました", completed: "検証完了", failed: "検証できませんでした", expired: "承認の期限切れ" };
 
@@ -31,7 +32,12 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
   const [local, setLocal] = useState<{ files: File[]; prefix: string; sha256: string; files_: number } | null>(null);
   const job = view?.job;
   const active = !!job && ["waiting", "running", "cancelling"].includes(job.status);
-  const env = view?.environments.find((e) => e.id === job?.environment) ?? view?.environments[0];
+  // environments that hold the selected folder's code (by path prefix); an active run keeps its own
+  const matching = useMemo(() => (view?.environments ?? []).filter((e) => e.source_prefix !== undefined
+    && files.some((f) => (f.webkitRelativePath || f.name).startsWith(e.source_prefix as string))), [view, files]);
+  const [chosen, setChosen] = useState<string | null>(null);
+  const env = (active ? view?.environments.find((e) => e.id === job?.environment) : undefined)
+    ?? matching.find((e) => e.id === chosen) ?? matching[0];
   // a failed environment check hides the last description: an unreachable environment is never shown as ready
   const [envDown, setEnvDown] = useState(false);
   const described = envDown ? null : env?.described ?? null;
@@ -59,9 +65,15 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
   const mine = local && local.files === files && local.prefix === prefix ? { sha256: local.sha256, files: local.files_ } : undefined;
   const same = !!(described && mine && mine.files > 0 && mine.sha256 === described.source.sha256);
 
-  const result = job?.status === "completed" ? job.receipt?.result ?? null : null;
+  const result = job?.status === "completed" && job.environment === env?.id ? job.receipt?.result ?? null : null;
   const resultSame = !!(result && same && result.bindings?.source?.sha256 === mine?.sha256);
   useEffect(() => { onResult(resultSame ? result : null); }, [resultSame, result, onResult]);
+  // results seen on this screen, for the comparison (another configuration, or the code before a fix)
+  const [history, setHistory] = useState<{ key: string; run: RuntimeRun; title: string }[]>([]);
+  const shownKey = resultSame && result ? result.report_sha256 : null;
+  if (shownKey && result && env && !history.some((h) => h.key === shownKey))
+    setHistory([...history, { key: shownKey, run: result, title: env.title }].slice(-6));
+  const previous = shownKey ? [...history].reverse().find((h) => h.key !== shownKey) ?? null : null;
 
   const act = async (body: Record<string, unknown>) => {
     setBusy(true); setError("");
@@ -77,10 +89,11 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
     finally { setBusy(false); }
   };
   // the environment check runs by itself once per folder selection (it only reads the VM: same audit as the button)
-  const checkedFor = useRef<File[] | null>(null);
+  const checkedFor = useRef<string | null>(null);
+  useEffect(() => { checkedFor.current = null; }, [files]);
   useEffect(() => {
-    if (!view?.may_request || !view.available || !env || active || busy || !files.length || checkedFor.current === files) return;
-    checkedFor.current = files;
+    if (!view?.may_request || !view.available || !env || active || busy || !files.length || checkedFor.current === `${env.id}`) return;
+    checkedFor.current = `${env.id}`;
     void act({ action: "describe", environment: env.id });
   });
   const seconds = useMemo(() => job?.started_at && job.finished_at ? Math.round(job.finished_at - job.started_at) : null, [job]);
@@ -93,7 +106,11 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
         {view && <span className={`text-xs ${view.available ? "text-zinc-500" : "text-red-700 dark:text-red-300"}`}>{view.available ? "実行可能" : "停止中（緊急停止・一時停止）"}</span>}
       </div>
       {error && <p role="alert" className="text-xs text-red-700 dark:text-red-300">{error}</p>}
-      {view && !env && <p className="text-xs text-zinc-500">この組織には隔離検証環境が登録されていません。</p>}
+      {view && !env && <p className="text-xs text-zinc-500">選択したフォルダのコードを持つ隔離検証環境が登録されていません。</p>}
+      {matching.length > 1 && !active && <div role="radiogroup" aria-label="検証する構成" className="flex flex-wrap gap-2">
+        {matching.map((e) => <label key={e.id} className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs ${e.id === env?.id ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900" : "border-zinc-300 dark:border-zinc-700"}`}>
+          <input type="radio" className="sr-only" name="runtime-env" checked={e.id === env?.id} onChange={() => setChosen(e.id)} />{e.title}</label>)}
+      </div>}
       {env && <>
         <p className="text-xs text-zinc-500">{env.title}{described ? ` ／ ${described.plan.checks.length}項目 ／ 計画 ${described.plan_sha256.slice(0, 12)}…` : ""}</p>
         {described && <p className={`text-xs ${same ? "text-green-800 dark:text-green-300" : "text-amber-800 dark:text-amber-300"}`}>
@@ -117,6 +134,7 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
             <button type="button" className="rounded-lg border border-red-300 px-3 py-1.5 text-sm font-medium text-red-800 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:text-red-200"
               disabled={busy} onClick={() => act({ action: "cancel", id: job!.id })}>停止する</button>}
         </div>
+        {resultSame && result && env && <RuntimeResults run={result} title={env.title} previous={previous} />}
         <p className="text-xs text-zinc-500">依頼者とは別の承認責任者の承認後に、依頼者が開始します。依頼・開始・停止・結果は監査ログに記録され、緊急停止で実行中の検証も止まります。</p>
       </>}
     </div>

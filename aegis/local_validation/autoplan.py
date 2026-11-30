@@ -141,7 +141,7 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", n
     if t == "string" or not t:
         fmt, low = schema.get("format"), name.lower()
         if fmt == "email" or "email" in low or "mail" == low:
-            return f"{mark}.{nonce}@example.test" if nonce else f"seed:mail.{mark}"
+            return f"{mark}.{nonce}@example.com" if nonce else f"seed:mail.{mark}"
         if re.fullmatch(r"user_?name|login", low):
             return f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}" if nonce else f"seed:name.{mark}"
         if fmt == "date-time":
@@ -402,7 +402,7 @@ def firebase_accounts(auth_host: str, project: str, admin_claims: dict | None) -
     base = f"http://{auth_host}/identitytoolkit.googleapis.com/v1"
     tokens, idents = {}, {}
     for role in ("subject", "other_org") + (("admin",) if admin_claims else ()):
-        email, password = f"vulnix-{role.replace('_', '-')}@example.test", "Vx-" + hashlib.sha256(role.encode()).hexdigest()[:20]
+        email, password = f"vulnix-{role.replace('_', '-')}@example.com", "Vx-" + hashlib.sha256(role.encode()).hexdigest()[:20]
         status, body, _ = _call(f"{base}/accounts:signInWithPassword?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
         if status != 200:
             status, body, _ = _call(f"{base}/accounts:signUp?key=fake", "POST", {"email": email, "password": password, "returnSecureToken": True})
@@ -463,7 +463,9 @@ def app_accounts(spec: dict, target: str, nonce: str, admin: dict | None = None)
     from credentials the environment builder put into the app's synthetic configuration."""
     ops = operations(spec)
     notes, tokens, idents = [], {}, {}
-    signup = next((o for o in ops if o["method"] == "POST" and SIGNUP.search(o["path"]) and o["body"]), None)
+    # an explicit sign-up path first; a bare POST /users is often an administrator's "create user"
+    cands = [o for o in ops if o["method"] == "POST" and SIGNUP.search(o["path"]) and o["body"]]
+    signup = sorted(cands, key=lambda o: not re.search(r"register|sign-?up|sign_up", o["path"], re.I))[0] if cands else None
     if not signup:
         notes.append("no sign-up endpoint in the API description")
     for role in ("subject", "other_org") if signup else ():
@@ -529,7 +531,7 @@ def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict, nonce: str
     for c in plan["checks"]:
         for ref in _seed_values(c.get("body")):
             kind, mark = ref.split(".", 1)
-            refs[ref] = f"{mark}.{nonce}@example.test" if kind == "mail" else f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}"
+            refs[ref] = f"{mark}.{nonce}@example.com" if kind == "mail" else f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}"
     for ref in wanted:
         if ref in refs:
             continue

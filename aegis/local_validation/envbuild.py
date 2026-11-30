@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -29,9 +30,16 @@ import tomllib
 import warnings
 from pathlib import Path
 
+from .control import DOCKER_VM, vm_command
+
 SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "env", "__pycache__", "dist", "build", ".mypy_cache", ".pytest_cache", "tests", "test"}
 SECRET_GLOBS = (".env*", "*.key", "*.pem", "*credential*", "*api-key*")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+# folder names come from the code being verified (untrusted): only plain path characters ever reach a shell
+SAFE_REL = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}(?:/[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}){0,8})?$")
+SAFE_PREFIX = re.compile(r"^[\w.-]+(?:/[\w.-]+)*/$")
+# a dependency is a package from the index, never a path or option that would build the app's own code with network
+REQUIREMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9_,.\s-]*\])?\s*((==|>=|<=|~=|!=|<|>)[^;#\s@]*(\s*,\s*(==|>=|<=|~=|!=|<|>)[^;#\s@]*)*)?\s*(;[^#@]*)?$")
 HERE = Path(__file__).resolve().parent
 
 
@@ -134,7 +142,7 @@ def synthetic_settings(fields: list[dict], db: str, db_url: str) -> tuple[dict, 
             if re.search(r"ADMIN|SUPERUSER|ROOT", up):
                 admin["password"] = v
         elif "EmailStr" in t or "EMAIL" in up or re.search(r"(ADMIN|SUPERUSER)(_USER(NAME)?)?$", up):
-            v = "vulnix-admin@example.test" if re.search(r"ADMIN|SUPERUSER", up) else "vulnix@example.test"
+            v = "vulnix-admin@example.com" if re.search(r"ADMIN|SUPERUSER", up) else "vulnix@example.com"
             if re.search(r"ADMIN|SUPERUSER", up):
                 admin["username"] = v
         elif t in ("int",):
@@ -152,7 +160,7 @@ def synthetic_settings(fields: list[dict], db: str, db_url: str) -> tuple[dict, 
 # --- the VM ----------------------------------------------------------------------------------------------------------
 
 def sh(vm: str, script: str, timeout: float = 1800) -> str:
-    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-lc", script], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    p = subprocess.run(vm_command(vm, script), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         raise BuildError(f"VM command failed ({p.returncode}): {(p.stderr or p.stdout)[-800:]}")
     return p.stdout
@@ -163,7 +171,7 @@ def push_tar(vm: str, local_dir: Path, remote_dir: str, excludes: tuple[str, ...
     for e in excludes:
         ex += ["--exclude", e]
     tar = subprocess.Popen(["tar", "--no-xattrs", *ex, "-czf", "-", "-C", str(local_dir), "."], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-c", f"mkdir -p {remote_dir} && tar -xzf - -C {remote_dir} 2>/dev/null"],
+    p = subprocess.run(vm_command(vm, f"mkdir -p {remote_dir} && tar -xzf - -C {remote_dir} 2>/dev/null"),
                        stdin=tar.stdout, capture_output=True, timeout=600)
     tar.wait()
     if p.returncode != 0:
@@ -171,23 +179,57 @@ def push_tar(vm: str, local_dir: Path, remote_dir: str, excludes: tuple[str, ...
 
 
 def write_remote(vm: str, path: str, text: str) -> None:
-    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-c", f"umask 077 && mkdir -p $(dirname {path}) && cat > {path}"],
+    p = subprocess.run(vm_command(vm, f"umask 077 && mkdir -p $(dirname {path}) && cat > {path}"),
                        input=text, capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
         raise BuildError("writing into the VM failed")
 
 
+def busy_check(vm: str) -> None:
+    """No rebuild (which opens the network) while a verification runs in this environment."""
+    try:
+        sh(vm, "pgrep -f '[v]x-run-' >/dev/null && exit 1 || exit 0", timeout=60)
+    except BuildError:
+        raise BuildError("検証の実行中は環境を作り直せません") from None
+
+
 def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: str, log=print) -> dict:
-    if not SAFE_NAME.match(vm) or not SAFE_NAME.match(slot):
+    docker = DOCKER_VM.match(vm)
+    if not (SAFE_NAME.match(vm) or docker) or not SAFE_NAME.match(slot):
         raise BuildError("unsafe VM or slot name")
     t0 = time.time()
     timings: dict[str, float] = {}
     prof = detect(source)
+    if not SAFE_REL.match(prof["root"]) or ".." in prof["root"] or not SAFE_PREFIX.match(prefix) or len(prefix) > 40:
+        raise BuildError("フォルダ名に使えない文字が含まれています（英数字・._- と / のみ）")
     log(f"detected: {prof['framework']} {prof['entry']} db={prof['database']} python>=3.{prof['python_minor']}")
     if prof["database"].startswith("unsupported"):
         raise BuildError(f"未対応のデータベース: {prof['database']}")
     timings["detect_s"] = time.time() - t0
-    exists = vm in subprocess.run(["limactl", "list", "-q"], capture_output=True, text=True).stdout.split()
+    if docker:
+        # a container on the operator's other machine: created from the official Python image, on the default
+        # network only while dependencies are fetched (it is detached from every network before the app starts)
+        user, host, name = docker.groups()
+        remote = ["ssh", "-o", "BatchMode=yes", f"{user}@{host}"]
+
+        def rdocker(*args, **kw):  # every argument quoted for the remote shell
+            return subprocess.run([*remote, shlex.join(["docker", *args])], capture_output=True, text=True, **kw)
+        names = rdocker("ps", "-a", "--format", "{{.Names}}", timeout=60).stdout.split()
+        if name not in names:
+            image = f"python:3.{prof['python_minor'] or 12}-slim-bookworm"
+            if rdocker("run", "-d", "--name", name, "--label", "vulnix.env=1", "--memory", "4g", "--cpus", "4", image, "sleep", "infinity",
+                       timeout=900).returncode != 0:
+                raise BuildError("the container could not be created")
+        else:
+            rdocker("start", name, timeout=120)
+        busy_check(vm)
+        # restarting the container ends every process in it (the app, anything it started): nothing runs when the
+        # network is attached
+        if rdocker("restart", "-t", "5", name, timeout=120).returncode != 0:
+            raise BuildError("the container could not be restarted before fetching")
+        sh(vm, "rm -f ~/slots/*/dyn/app.pid")
+        rdocker("network", "connect", "bridge", name, timeout=60)
+    exists = docker or vm in subprocess.run(["limactl", "list", "-q"], capture_output=True, text=True).stdout.split()
     if not exists:
         subprocess.run(["limactl", "start", f"--name={vm}", "--plain", "--mount-none", "--cpus=4", "--memory=4", "--disk=20", "--tty=false",
                         "template:ubuntu-24.04"], check=True, capture_output=True, timeout=900, stdin=subprocess.DEVNULL)
@@ -195,12 +237,22 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
         subprocess.run(["limactl", "start", vm, "--tty=false"], capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
     timings["vm_s"] = time.time() - t0
     # --- fetch phase: the only phase with network access --------------------------------------------------------
-    sh(vm, "sudo nft delete table inet vulnix_egress 2>/dev/null; true")
-    pkgs = "python3-venv python3-dev build-essential nftables curl libpq-dev" + (" postgresql" if prof["database"] == "postgres" else "")
-    sh(vm, f"export DEBIAN_FRONTEND=noninteractive; sudo apt-get update -q >/dev/null && sudo apt-get install -y -q {pkgs} >/dev/null")
+    # no application runs while the network is open: stop every app of this machine, confirm none is left, then lift
+    # the outbound block
+    if not docker:
+        busy_check(vm)
+        sh(vm, "for f in ~/slots/*/dyn/app.pid; do [ -f $f ] && kill -TERM -$(cat $f) 2>/dev/null; done; "
+               "for i in $(seq 1 20); do pgrep -f \"$HOME/slots/\" >/dev/null || break; sleep 0.5; done; "
+               "pkill -KILL -f \"$HOME/slots/\"; sleep 0.5; pgrep -f \"$HOME/slots/\" >/dev/null && exit 1; rm -f ~/slots/*/dyn/app.pid; "
+               "sudo nft delete table inet vulnix_egress 2>/dev/null; true")
+    pkgs = ("build-essential curl libpq-dev procps" if docker else "python3-venv python3-dev build-essential nftables curl libpq-dev") + \
+        (" postgresql" if prof["database"] == "postgres" else "")
+    sudo = "" if docker else "sudo "
+    sh(vm, f"export DEBIAN_FRONTEND=noninteractive; {sudo}apt-get update -q >/dev/null && {sudo}apt-get install -y -q {pkgs} >/dev/null")
     timings["packages_s"] = time.time() - t0
     base = f"~/slots/{slot}"
-    sh(vm, f"rm -rf {base}/app && mkdir -p {base}/app {base}/dyn ~/vx/aegis")
+    # a fresh copy of the code: its database and set-up start over too
+    sh(vm, f"rm -rf {base}/app {base}/dyn/initialized {base}/dyn/running-source && mkdir -p {base}/app {base}/dyn ~/vx/aegis")
     push_tar(vm, Path(source).expanduser(), f"{base}/app", (*SECRET_GLOBS, ".git", "node_modules", "venv", ".venv", "__pycache__"))
     push_tar(vm, HERE.parent, "~/vx/aegis", ("__pycache__", "*.pyc", "data*"))
     root = f"{base}/app/{prof['root']}".rstrip("/")
@@ -214,18 +266,37 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
     else:
         sh(vm, f"[ -x {venv}/bin/python ] || python3 -m venv {venv}")
         pip = f"{venv}/bin/pip install -q"
+    reqs = list(prof["dependencies"])
     if prof["requirements"]:
-        sh(vm, f"cd {root} && {pip} -r requirements.txt")
-    if prof["dependencies"]:
-        quoted = " ".join("'" + d.replace("'", "") + "'" for d in prof["dependencies"])
-        sh(vm, f"cd {root} && {pip} {quoted}")
+        base_dir = Path(source).expanduser() / prof["root"]
+        reqs += [ln.split("#", 1)[0].strip() for ln in (base_dir / "requirements.txt").read_text(errors="replace").splitlines()]
+    reqs = [x for x in reqs if x]
+    skipped = [x for x in reqs if not REQUIREMENT.match(x)]
+    wanted = [x for x in reqs if REQUIREMENT.match(x)]
+    if skipped:
+        log(f"not installed (paths, options or direct references are never fetched): {skipped[:10]}")
+    if wanted:
+        sh(vm, f"{pip} " + " ".join(shlex.quote(x) for x in wanted))
     sh(vm, f"{pip} {'uvicorn' if prof['framework'] == 'fastapi' else 'werkzeug'}")
     timings["dependencies_s"] = time.time() - t0
     # --- synthetic configuration (written before the network is closed; values are synthetic) -------------------
-    db_pw = secrets.token_hex(12)
+    # synthetic secrets stay the same across rebuilds of this slot: the test database keeps the accounts made with them
+    try:
+        previous = json.loads(sh(vm, f"cat {base}/dyn/app.json 2>/dev/null || true") or "{}")
+    except (ValueError, BuildError):
+        previous = {}
+    db_pw = previous.get("db_password") or secrets.token_hex(12)
     db_url = (f"postgresql+psycopg://vulnix:{db_pw}@127.0.0.1:5432/vx_{slot.replace('-', '_')}" if prof["database"] == "postgres"
-              else f"sqlite:///{root}/vulnix-synthetic.db")
+              else f"sqlite:///{root.replace('~/', '~/')}/vulnix-synthetic.db")
     env, admin = synthetic_settings(prof["settings"], prof["database"], db_url)
+    for k, v in (previous.get("env") or {}).items():
+        if k in env and k not in overrides and not re.search(r"(DATABASE|DB)_(URL|URI|DSN)$", k.upper()):
+            env[k] = v
+    if admin:
+        admin = {"username": next((env[f["name"]] for f in prof["settings"] if env.get(f["name"]) == admin["username"] or
+                                   (re.search(r"ADMIN|SUPERUSER", f["name"].upper()) and "@" in env.get(f["name"], ""))), admin["username"]),
+                 "password": next((env[f["name"]] for f in prof["settings"] if re.search(r"ADMIN|SUPERUSER", f["name"].upper())
+                                   and "PASSWORD" in f["name"].upper()), admin["password"])}
     env.update(overrides)
     app = {"framework": prof["framework"], "cwd": root, "entry": prof["entry"], "port": port, "venv": venv, "env": env,
            "database": prof["database"], "db_password": db_pw if prof["database"] == "postgres" else None, "db_name": f"vx_{slot.replace('-', '_')}",
@@ -234,6 +305,12 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
     if admin:
         write_remote(vm, f"{base}/dyn/admin.json", json.dumps(admin))
     # --- isolate and prepare ---------------------------------------------------------------------------------------
+    if docker:
+        nets = rdocker("inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", name, timeout=60).stdout.split()
+        for n in nets:
+            rdocker("network", "disconnect", "-f", n, name, timeout=60)
+        if rdocker("inspect", "-f", "{{len .NetworkSettings.Networks}}", name, timeout=60).stdout.strip() != "0":
+            raise BuildError("the container could not be detached from its networks")
     out = sh(vm, f"cd ~/vx && python3 -m aegis.local_validation.vmprep prepare --slot {slot}", timeout=900)
     timings["prepare_s"] = time.time() - t0
     result = json.loads(out.strip().splitlines()[-1])

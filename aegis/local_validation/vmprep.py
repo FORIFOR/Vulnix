@@ -23,16 +23,28 @@ from pathlib import Path
 from . import attest, autoplan
 
 HERE = Path(__file__).resolve().parent
+ROOT = os.geteuid() == 0  # inside a container the preparation runs as root, in a VM as a sudo-capable user
+SUDO = [] if ROOT else ["sudo"]
 
 
 def _run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+    except FileNotFoundError:  # a tool this machine does not have (nft in a container, systemctl, ...)
+        return subprocess.CompletedProcess(cmd, 127, "", "not found")
 
 
 def isolate() -> dict:
-    r = _run(["sudo", "nft", "-f", str(HERE / "egress.nft")])
-    if r.returncode != 0:
+    # a VM blocks outbound traffic with nftables; a container has been detached from every network (only loopback
+    # is left), where nft is not available. Either way the probes below must all fail before anything runs.
+    r = _run([*SUDO, "nft", "-f", str(HERE / "egress.nft")])
+    if r.returncode != 0 and not ROOT:
         raise SystemExit("the outbound block could not be applied")
+    if ROOT:
+        # a container: it must have no network interface but loopback (detached from every network)
+        nics = sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else []
+        if nics != ["lo"]:
+            raise SystemExit(f"the container still has network interfaces: {nics}")
     state = attest.egress_blocked(timeout=1.0)
     if not state["ok"]:
         raise SystemExit("outbound traffic is not blocked")
@@ -42,7 +54,8 @@ def isolate() -> dict:
 def database(app: dict) -> None:
     if app["database"] != "postgres":
         return
-    _run(["sudo", "systemctl", "start", "postgresql"])
+    if _run([*SUDO, "systemctl", "start", "postgresql"]).returncode != 0:
+        _run([*SUDO, "service", "postgresql", "start"])
     for _ in range(30):
         if _run(["pg_isready", "-h", "127.0.0.1"]).returncode == 0:
             break
@@ -52,14 +65,17 @@ def database(app: dict) -> None:
         raise SystemExit("bad synthetic database settings")
     sql = (f"DO $$BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='vulnix') THEN CREATE ROLE vulnix LOGIN PASSWORD '{pw}'; "
            f"ELSE ALTER ROLE vulnix PASSWORD '{pw}'; END IF; END$$;")
-    _run(["sudo", "-u", "postgres", "psql", "-q", "-c", sql])
-    if name not in _run(["sudo", "-u", "postgres", "psql", "-Atc", "SELECT datname FROM pg_database"]).stdout.split():
-        _run(["sudo", "-u", "postgres", "createdb", "-O", "vulnix", name])
+    as_pg = ["runuser", "-u", "postgres", "--"] if ROOT else ["sudo", "-u", "postgres"]
+    _run([*as_pg, "psql", "-q", "-c", sql])
+    if name not in _run([*as_pg, "psql", "-Atc", "SELECT datname FROM pg_database"]).stdout.split():
+        _run([*as_pg, "createdb", "-O", "vulnix", name])
 
 
 def _env(app: dict) -> dict:
     # only synthetic settings: nothing inherited from the shell, no proxy for test traffic
-    return {"HOME": os.environ.get("HOME", "/tmp"), "PATH": f"{app['venv']}/bin:/usr/bin:/bin", "NO_PROXY": "*", "LANG": "C.UTF-8", **app["env"]}
+    # the project folder is importable, as when the project is installed into its own environment
+    return {"HOME": os.environ.get("HOME", "/tmp"), "PATH": f"{app['venv']}/bin:/usr/bin:/bin", "NO_PROXY": "*", "LANG": "C.UTF-8",
+            "PYTHONPATH": app["cwd"], **app["env"]}
 
 
 def _up(port: int) -> bool:
@@ -81,9 +97,11 @@ def stop_app(dyn: Path) -> None:
         time.sleep(1.5)
 
 
-def start_app(app: dict, dyn: Path) -> None:
+def start_app(app: dict, dyn: Path, retried: bool = False) -> None:
     env, cwd = _env(app), app["cwd"]
-    if app.get("prestart"):
+    if retried:
+        r = None
+    elif app.get("prestart"):
         r = _run(["bash", "scripts/prestart.sh"], cwd=cwd, env=env, timeout=600)
     elif app.get("alembic"):
         r = _run([f"{app['venv']}/bin/alembic", "upgrade", "head"], cwd=cwd, env=env, timeout=600)
@@ -103,6 +121,14 @@ def start_app(app: dict, dyn: Path) -> None:
         if _up(app["port"]):
             return
         if p.poll() is not None:
+            # a built frontend the backend serves (static files) is not part of the API check: an empty folder in its
+            # place lets the API start; recorded, and tried once
+            tail = (dyn / "app.log").read_text(errors="replace")[-3000:]
+            m = re.search(r"[Dd]irectory '([^']+)' does not exist", tail)
+            if m and not retried and m.group(1).startswith(app["cwd"] + "/") and ".." not in m.group(1):
+                Path(m.group(1)).mkdir(parents=True, exist_ok=True)
+                (dyn / "notes.txt").open("a").write(f"empty static folder created: {m.group(1)[len(app['cwd']) + 1:]}\n")
+                return start_app(app, dyn, retried=True)
             raise SystemExit("the application exited on start (see app.log)")
         time.sleep(1)
     raise SystemExit("the application did not answer within 120 s")
@@ -126,6 +152,8 @@ def prepare(slot: str) -> dict:
     base = Path.home() / "slots" / slot
     dyn = base / "dyn"
     app = json.loads((dyn / "app.json").read_text())
+    app["cwd"], app["venv"] = os.path.expanduser(app["cwd"]), os.path.expanduser(app["venv"])
+    app["env"] = {k: v.replace("sqlite:///~/", f"sqlite:///{Path.home()}/") for k, v in app["env"].items()}
     t0 = time.time()
     isolate()
     database(app)

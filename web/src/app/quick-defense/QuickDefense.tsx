@@ -7,7 +7,9 @@ import RuntimeDefense from "./RuntimeDefense";
 import ReviewedDefense from "./ReviewedDefense";
 import DefenseOverview from "./DefenseOverview";
 import { SecurityGraphPanel } from "@/components/security/SecurityGraphPanel";
-import { RuntimeApprovalRequest } from "@/components/security/RuntimeValidation";
+import { RuntimeApprovalRequest, RuntimeValidation } from "@/components/security/RuntimeValidation";
+
+const ignoreRuntime = () => {};
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/useSession";
 import { catalogSources, osvSources, type CatalogSource } from "@/lib/catalogUpdate";
@@ -404,6 +406,10 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
         </p>}
       {visible && mode === "local" && <DefenseOverview rows={visible} files={files} signedIn={signedIn} />}
       {visible && mode === "local" && report?.securityGraph && <SecurityGraphPanel graph={report.securityGraph} files={files} />}
+      {/* no screen-to-API graph (e.g. an API-only backend): runtime verification still runs from here */}
+      {visible && mode === "local" && report && !report.securityGraph && files.length > 0 &&
+        <section aria-label="隔離環境での実行時検証" className="space-y-2"><h2 className="text-lg font-semibold">隔離環境での実行時検証</h2>
+          <RuntimeValidation files={files} onResult={ignoreRuntime} /></section>}
       {visible && <section className="space-y-3" aria-label="検証結果">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-semibold">{mode === "demo" ? "模擬データの結果" : "ローカル入力の結果"}</h2>

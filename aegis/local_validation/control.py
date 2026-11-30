@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import secrets
 import signal
 import stat
@@ -61,16 +62,31 @@ def load_environments(path: Path) -> dict[str, dict[str, dict]]:
     return out
 
 
+DOCKER_VM = re.compile(r"^docker/([a-z_][a-z0-9_-]{0,31})/(\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9][a-z0-9.-]{0,62})/(vx-[a-z0-9_-]{1,40})$")
+
+
+def vm_command(vm: str, script: str) -> list[str]:
+    """How a registered environment is reached: a local Lima VM by name, or a container on another machine of the
+    operator's ("docker/<user>/<host>/<container>", reached over SSH with key auth; the container itself has no
+    network during verification)."""
+    m = DOCKER_VM.match(vm)
+    if m:
+        user, host, container = m.groups()
+        remote = " ".join(shlex.quote(x) for x in ("docker", "exec", "-i", container, "bash", "-lc", script))
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"{user}@{host}", remote]
+    return ["limactl", "shell", vm, "--", "bash", "-lc", script]
+
+
 def limactl_shell(vm: str, script: str, timeout: float) -> tuple[int, str]:
     try:
-        p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-lc", script], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(vm_command(vm, script), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return 124, ""
     return p.returncode, p.stdout[:MAX_OUTPUT]
 
 
 def limactl_spawn(vm: str, script: str) -> subprocess.Popen:
-    return subprocess.Popen(["limactl", "shell", vm, "--", "bash", "-lc", script], stdout=subprocess.PIPE,
+    return subprocess.Popen(vm_command(vm, script), stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, text=True, start_new_session=True)
 
 
@@ -139,7 +155,9 @@ class RuntimeValidationControl:
                 if job["status"] == "waiting" and (not approval or approval["status"] == "rejected"
                         or time.monotonic() >= job["deadline"] or job["generation"] != svc._run_generation):
                     public["status"] = "expired"
-            envs = [{"id": e["id"], "title": e["title"], "described": self.described.get(e["id"])} for e in self.environments.values()]
+            # the folder prefix lets the screen offer the environments that hold the selected folder's code
+            envs = [{"id": e["id"], "title": e["title"], "source_prefix": e["source_prefix"], "described": self.described.get(e["id"])}
+                    for e in self.environments.values()]
             return {"environments": envs, "job": public, "available": self._enabled(), "assessment": svc.a.id,
                     "unstopped": sorted(self.unstopped)}
 
