@@ -80,8 +80,6 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
   const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [ended, setEnded] = useState<"timeout" | "cancelled" | null>(null);
   const running = useRef<(() => void) | null>(null);
-  // picking a folder starts the scan (no extra click); the scan itself never runs or sends the code
-  const autoScan = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -149,7 +147,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
     }
   }
 
-  function run(kind: "local" | "demo") {
+  function run(kind: "local" | "demo", picked: File[] = files) {
     setReport(null);
     setResults(null);
     setError("");
@@ -207,7 +205,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
         vulnerabilities: [...localNvd, ...(official.sources.some(({ source }) => source.startsWith("NVD-")) ? [] : official.legacy.NVD?.records ?? [])],
         osv: [...osv, ...osvSources.flatMap((source) => cachedSources.has(source) ? [] : official.legacy[source]?.records ?? [])],
       };
-      const sources = files.map((file) => ({ file, path: file.webkitRelativePath || file.name }));
+      const sources = picked.map((file) => ({ file, path: file.webkitRelativePath || file.name }));
       if (sbom) sources.push({ file: sbom, path: "inventory.sbom.json" });
       worker.postMessage({ files: sources, feed });
     } catch {
@@ -216,14 +214,6 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
       setError("このブラウザでは検証を開始できませんでした。");
     }
   }
-
-  useEffect(() => {
-    if (!autoScan.current) return;
-    if (!files.length || !selected.size) { autoScan.current = false; return; }  // only right after a pick
-    if (!cacheReady) return;
-    autoScan.current = false;
-    run("local");
-  }); // runs after the render that carries the picked files
 
   const folders = useMemo(() => {
     const by = new Map<string, File[]>();
@@ -271,14 +261,15 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             if (results && mode === "local" && files.length && !adding.current)
               setPrevious({ rows: results, folder: [...new Set(files.map((f) => f.webkitRelativePath.split("/")[0]))].join("・") || "前回のフォルダ" });
             const picked = !tooMany && list ? Array.from(list) : [];
+            let next = picked;
             // "フォルダを追加": a frontend and a backend in separate folders are diagnosed as one project
             if (adding.current) {
               // an added folder with the same name as a selected one replaces it (picking it again after a fix)
               const top = (f: File) => f.webkitRelativePath.split("/")[0];
               const replaced = new Set(picked.map(top));
-              if (picked.length) setFiles([...files.filter((f) => !replaced.has(top(f))), ...picked]);
-            } else setFiles(picked);
-            autoScan.current = picked.length > 0;
+              next = picked.length ? [...files.filter((f) => !replaced.has(top(f))), ...picked] : files;
+            }
+            setFiles(next);
             adding.current = false;
             setReport(null);
             setResults(null);
@@ -286,6 +277,8 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             setEnded(null);
             setError(tooMany ? "ファイルが20万件を超えています。さらに小さいフォルダを選んでください。" : "");
             event.target.value = "";
+            // picking a folder starts the scan (no extra click); the scan never runs or sends the code
+            if (picked.length && cacheReady && selected.size && !updating) run("local", next);
           }} />
         </label>
         {files.length > 0 && <button type="button" disabled={busy} className="ml-2 inline-flex items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
