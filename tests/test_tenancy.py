@@ -588,6 +588,108 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
             alternate.shutdown()
             alternate.server_close()
 
+    def test_runtime_validation_needs_matching_code_a_distinct_approver_and_stops_on_emergency(self):
+        from aegis.local_validation import control as rv
+        from aegis.local_validation.plan import digest, validate
+        owner = self.login("padmin", "padmin-pw-1")
+        runner, outsider = self.signup("rvrunner"), self.signup("rvoutsider")
+        _, invite = self.reg.store.create_invite(DEFAULT_ORG, "padmin", ["runner"])
+        self.reg.store.accept_invite(invite, "rvrunner")
+        plan = validate({"version": 1, "target": "http://127.0.0.1:8000", "environment": "fake VM",
+                         "roles": {"subject": {"token_env": "VULNIX_TEST_TOKEN_OWNER"}, "anonymous": None},
+                         "checks": [{"id": "c", "kind": "authentication", "method": "GET", "path": "/x", "params": {},
+                                     "marker": "VULNIX-SYN-abcdef123456", "expect": {"subject": "allow", "anonymous": "deny"}}]})
+        source = {"sha256": "a" * 64, "files": 3, "prefix": "app/"}
+        calls = []
+
+        def shell(vm, script, timeout):
+            calls.append(script)
+            if "pkill" in script:
+                return 0, ""
+            return 0, json.dumps({"plan": plan, "plan_sha256": digest(plan)}, indent=2) + "\n" + json.dumps(source)
+
+        report = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(plan), "summary": {"defended": 1},
+                  "attestation": {"ok": True}, "bindings": {"source": source}, "results": []}
+
+        slow = []
+
+        def spawn(vm, script):
+            calls.append(script)
+            wait = 30 if slow else 0.3
+            proc = subprocess.Popen(["python3", "-c", f"import time; time.sleep({wait}); print({json.dumps(json.dumps(report))})"],
+                                    stdout=subprocess.PIPE, text=True, start_new_session=True)
+            slow.append(proc)
+            return proc
+
+        parent = Path(self.tmp.name) / "rv"
+        parent.mkdir(mode=0o700)
+        registry = parent / "envs.json"
+        env = {"org": DEFAULT_ORG, "id": "fake", "title": "Fake VM", "vm": "fake-vm", "workdir": "~/vx", "plan": "~/dyn/plan.json",
+               "source": "~/dn/app", "source_prefix": "app/", "seed": "~/dyn/seed.json", "tokens": "~/dyn/tokens.env", "prepare": ""}
+        registry.write_text(json.dumps([env]))
+        registry.chmod(0o600)
+        with patch.object(rv, "limactl_shell", shell), patch.object(rv, "limactl_spawn", spawn):
+            handler = make_handler(self.svc, self.ops, tenancy=self.reg, runtime_validation_registry=registry)
+            alternate = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=alternate.serve_forever, daemon=True).start()
+            self.root = f"http://127.0.0.1:{alternate.server_port}/api"
+            try:
+                endpoint = "/assets/runtime-validation"
+                self.assertEqual(self.req(outsider, endpoint, org=DEFAULT_ORG)[0], 403)
+                self.assertEqual(self.req(outsider, endpoint, {"action": "describe", "environment": "fake"}, DEFAULT_ORG)[0], 403)
+                self.assertEqual(self.req(outsider, endpoint, org=outsider["orgs"][0]["id"])[0], 404)
+                status, view = self.req(runner, endpoint, {"action": "describe", "environment": "fake"}, DEFAULT_ORG)
+                self.assertEqual(status, 200, view)
+                described = view["environments"][0]["described"]
+                request = {"action": "request", "environment": "fake", "plan_sha256": described["plan_sha256"],
+                           "source_sha256": described["source"]["sha256"]}
+                self.assertEqual(self.req(runner, endpoint, {**request, "source_sha256": "b" * 64}, DEFAULT_ORG)[0], 409)
+                self.assertEqual(self.req(runner, endpoint, {**request, "vm": "other"}, DEFAULT_ORG)[0], 400)
+                status, result = self.req(runner, endpoint, request, DEFAULT_ORG)
+                self.assertEqual(status, 200, result)
+                aid = result["job"]["id"]
+                decide = f"/assessments/{view['assessment']}/approvals/{aid}"
+                self.assertEqual(self.req(runner, decide, {"decision": "approve"}, DEFAULT_ORG)[0], 403)
+                self.assertEqual(self.req(outsider, decide, {"decision": "approve"}, DEFAULT_ORG)[0], 403)
+                self.assertEqual(self.req(runner, endpoint, {"action": "start", "id": aid}, DEFAULT_ORG)[0], 409)
+                self.assertEqual(self.req(owner, decide, {"decision": "approve"}, DEFAULT_ORG)[0], 200)
+                self.assertEqual(self.req(owner, endpoint, {"action": "start", "id": aid}, DEFAULT_ORG)[0], 409)  # only the requester
+                self.assertEqual(self.req(runner, endpoint, {"action": "start", "id": aid}, DEFAULT_ORG)[0], 200)
+                for _ in range(50):
+                    job = self.req(runner, endpoint, org=DEFAULT_ORG)[1]["job"]
+                    if job["status"] not in ("running", "cancelling"):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(job["status"], "completed", job)
+                self.assertEqual(job["receipt"]["result"]["summary"], {"defended": 1})
+                self.assertEqual(len(job["receipt"]["receipt_sha256"]), 64)
+                self.assertTrue(any("--approve " + described["plan_sha256"] in c for c in calls))
+                events = [json.loads(l)["event"] for l in (Path(self.svc.audit.path).read_text().splitlines()) if "runtime_validation" in l]
+                self.assertEqual([e for e in events if e.startswith("runtime_validation.")][-3:],
+                                 ["runtime_validation.requested", "runtime_validation.started", "runtime_validation.finished"])
+                # a run in progress stops when the requester cancels; the process is killed, no result is kept
+                status, result = self.req(runner, endpoint, request, DEFAULT_ORG)
+                aid = result["job"]["id"]
+                self.assertEqual(self.req(owner, f"/assessments/{view['assessment']}/approvals/{aid}", {"decision": "approve"}, DEFAULT_ORG)[0], 200)
+                self.assertEqual(self.req(runner, endpoint, {"action": "start", "id": aid}, DEFAULT_ORG)[0], 200)
+                time.sleep(0.3)
+                self.assertEqual(self.req(runner, endpoint, {"action": "cancel", "id": aid}, DEFAULT_ORG)[0], 200)
+                for _ in range(50):
+                    job = self.req(runner, endpoint, org=DEFAULT_ORG)[1]["job"]
+                    if job["status"] not in ("running", "cancelling"):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(job["status"], "cancelled")
+                self.assertIsNone(job["receipt"])
+                self.assertIsNotNone(slow[-1].poll())
+                self.assertTrue(any("pkill" in c for c in calls))
+                # after an emergency stop nothing new can be requested
+                self.svc.emergency_stop("padmin")
+                self.assertEqual(self.req(runner, endpoint, request, DEFAULT_ORG)[0], 409)
+            finally:
+                alternate.shutdown()
+                alternate.server_close()
+
     def test_cloud_run_routes_are_scoped_to_member_and_admin(self):
         a, b = self.signup("cloudalice"), self.signup("cloudbob")
         a_org, b_org = a["orgs"][0]["id"], b["orgs"][0]["id"]

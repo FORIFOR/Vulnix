@@ -243,7 +243,8 @@ class ControlPlaneHTTPServer(ThreadingHTTPServer):
 def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_auth: bool | None = None,
                  allow_self_registration: bool | None = None, tenancy: TenantRegistry | None = None,
                  public_signup: bool | None = None, local_defense_python_root: Path | None = None,
-                 local_defense_node_bundle: Path | None = None, local_defense_registry: Path | None = None):
+                 local_defense_node_bundle: Path | None = None, local_defense_registry: Path | None = None,
+                 runtime_validation_registry: Path | None = None):
     default_svc = svc
     inventory = cloud_inventory.Inventory()
     local_controls = {}
@@ -259,6 +260,27 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
         local_controls[DEFAULT_ORG] = LocalDefenseControl(svc, python_root=local_defense_python_root,
                                                           node_bundle=local_defense_node_bundle,
                                                           portable=portable.get(DEFAULT_ORG))
+
+    runtime_envs = {}
+    runtime_controls = {}
+    if runtime_validation_registry:
+        from .local_validation.control import load_environments
+        runtime_envs = load_environments(runtime_validation_registry)
+        if tenancy is None and any(org != DEFAULT_ORG for org in runtime_envs):
+            raise ValueError("organization-specific runtime validation environments require tenancy")
+
+    def runtime_control(org, service):
+        """The runtime validation control of one organization, bound to that organization's service only."""
+        with local_controls_lock:
+            control = runtime_controls.get(org)
+            if control is not None:
+                return control if control.service is service else None
+            if org not in runtime_envs:
+                return None
+            from .local_validation.control import RuntimeValidationControl
+            control = RuntimeValidationControl(service, runtime_envs[org])
+            runtime_controls[org] = control
+            return control
 
     def local_control(org, service):
         with local_controls_lock:
@@ -1091,6 +1113,17 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
 
         def _get_org(self, p, u, svc, sess):
             """Reads of one organization's data, from that organization's service only."""
+            if p == "/api/assets/runtime-validation":
+                org = getattr(self, "_bound_org", DEFAULT_ORG)
+                if not sess:
+                    return self._json(401, {"error": "ログインが必要です"})
+                runtime = runtime_control(org, svc)
+                if runtime is None:
+                    return self._json(404, {"error": "隔離環境での実行時検証は構成されていません"})
+                return self._json(200, {**runtime.view(), "actor": sess.operator,
+                                        "may_request": bool(set(sess.roles) & {"operator", "approver", "admin"}),
+                                        "may_approve": "approver" in sess.roles
+                                        and _approver_class(sess.operator) == "registered"})
             if p == "/api/assets/local-defense":
                 org = getattr(self, "_bound_org", DEFAULT_ORG)
                 if not sess:
@@ -1926,6 +1959,27 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                         return {"connected": True}
 
                     return deliver(lambda _: reply(publish))
+                if p == "/api/assets/runtime-validation":
+                    org = getattr(self, "_bound_org", DEFAULT_ORG)
+                    runtime = runtime_control(org, svc)
+                    if runtime is None:
+                        return self._json(404, {"error": "隔離環境での実行時検証は構成されていません"})
+                    authority = live_request_authority(sess, org)
+                    action = body.get("action")
+                    if action == "describe" and set(body) == {"action", "environment"} and body["environment"] in runtime.environments:
+                        with authority.lease():
+                            runtime.describe(body["environment"], refresh=True)
+                    elif action == "request" and set(body) == {"action", "environment", "plan_sha256", "source_sha256"}:
+                        runtime.request(body["environment"], body["plan_sha256"], body["source_sha256"], actor, authority)
+                    elif action == "start" and set(body) == {"action", "id"}:
+                        runtime.start(body["id"], actor, authority)
+                    elif action == "cancel" and set(body) == {"action", "id"}:
+                        with authority.lease():
+                            runtime.cancel(body["id"], actor, "approver" in sess.roles)
+                    else:
+                        return self._json(400, {"error": "対応していない実行時検証の操作です"})
+                    return self._authorized_org_read(
+                        sess, org, lambda _: self._json(200, runtime.view()), reader=False)
                 if p == "/api/assets/local-defense":
                     org = getattr(self, "_bound_org", DEFAULT_ORG)
                     local_defense = local_control(org, svc)
@@ -2481,7 +2535,14 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                         return self._json(403, {"error": "承認には承認責任者の権限が必要です"})
                     aid = m.group(1)
                     approval = svc.a.approvals.get(aid)
-                    if approval and approval.get("local_requester"):
+                    if approval and approval.get("runtime_validation"):
+                        org = getattr(self, "_bound_org", DEFAULT_ORG)
+                        runtime = runtime_control(org, svc)
+                        if runtime is None:
+                            return self._json(404, {"error": "隔離環境での実行時検証は構成されていません"})
+                        runtime.decide(aid, decision, actor, _approver_class(actor),
+                                       live_request_authority(sess, org, approver=True))
+                    elif approval and approval.get("local_requester"):
                         org = getattr(self, "_bound_org", DEFAULT_ORG)
                         local_defense = local_control(org, svc)
                         if local_defense is None:
@@ -2568,7 +2629,8 @@ def _build_server(svc, a, data, first, seed, env_opt_out):
         make_handler(svc, ops, require_read_auth=read_auth, tenancy=tenancy,
                      local_defense_python_root=getattr(a, "local_defense_python_root", None),
                      local_defense_node_bundle=getattr(a, "local_defense_node_bundle", None),
-                     local_defense_registry=getattr(a, "local_defense_registry", None)),
+                     local_defense_registry=getattr(a, "local_defense_registry", None),
+                     runtime_validation_registry=getattr(a, "runtime_validation_registry", None)),
     )
     srv.daemon_threads = True
     print(f"Vulnix control plane: http://127.0.0.1:{a.port}  (audit: {data / 'audit.jsonl'})")
@@ -2652,6 +2714,8 @@ def main() -> None:
                     help="opt the default organization into a reviewed local Node.js bundle")
     ap.add_argument("--local-defense-registry", type=Path,
                     help="deployment-controlled registry for organization-scoped reviewed bundles")
+    ap.add_argument("--runtime-validation-registry", type=Path,
+                    help="operator-owned 0600 JSON of isolated environments for runtime A2B verification")
     ap.add_argument("--require-read-auth", action="store_true",
                     help="(default) Require operator authentication on GET endpoints")
     ap.add_argument("--no-read-auth", action="store_true",

@@ -10,11 +10,11 @@ export type NodeKind = "screen" | "call" | "endpoint" | "authentication" | "auth
 export type SecurityNode = { id: string; kind: NodeKind; label: string; file?: string; line?: number; status?: CheckStatus };
 export type SecurityEdge = { from: string; to: string; relation: "calls" | "handled_by" | "checks" | "reads" | "writes" | "returns"; certainty: Certainty };
 /** Static status of one A2B check. "verified" is reserved for runtime evidence and is never produced here. */
-export type CheckStatus = "action" | "review" | "static_ok" | "unverified" | "not_applicable" | "verified" | "exploited";
+export type CheckStatus = "action" | "review" | "static_ok" | "unverified" | "not_applicable" | "verified" | "exploited" | "unauthorized";
 /** What an isolated runtime check observed for one A2B item (synthetic data, loopback copy of the app). */
 export type RuntimeObservation = {
-  verdict: "defended" | "exploited" | "review" | "unverified";
-  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; verdict: string }>;
+  verdict: "defended" | "exploited" | "unauthorized_success" | "review" | "unverified";
+  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; state_changed?: boolean | null; verdict: string }>;
   checkId: string; planSha256: string; reportSha256: string; environment: string; finishedAt: string;
   /** the status the static analysis gave before the runtime result was applied */
   staticStatus: CheckStatus;
@@ -160,11 +160,24 @@ export function buildSecurityGraph(fe: FrontendFacts | null, routes: BackendRout
 /** The runtime evidence file produced by `python3 -m aegis.local_validation.runner` in the isolated machine. */
 export type RuntimeReport = {
   kind: "vulnix.runtime_a2b.v1"; plan_sha256: string; report_sha256: string; target: string; environment: string; finished_at: string;
+  attestation?: { ok: boolean; egress?: { ok: boolean }; application?: { ok: boolean; problems?: string[] } };
+  bindings?: { source?: { sha256: string; files: number; prefix: string } | null; seed_sha256?: string | null; plan_sha256: string; attestation_sha256: string };
   results: { id: string; kind: string; method: string; path: string; verdict: RuntimeObservation["verdict"];
     roles: RuntimeObservation["roles"] }[];
 };
 const RUNTIME_KIND: Record<string, A2BKind> = { authentication: "authentication", information_exposure: "authentication", object_ownership: "object_ownership",
   tenant_isolation: "object_ownership", function_level: "function_level" };
+
+/** A result is shown only for the code it was measured on and from an environment that confirmed its isolation. */
+export async function checkRuntimeBinding(report: RuntimeReport, files: { path: string; bytes: () => Promise<ArrayBuffer> }[]): Promise<void> {
+  const src = report.bindings?.source;
+  if (!src) throw new Error("この検証結果には対象コードのハッシュがありません。どのコードで測ったか確認できないため表示しません。");
+  const here = await sourceManifest(files, src.prefix);
+  if (!here.files) throw new Error(`選択したフォルダに検証対象のコード（${src.prefix || "ルート"} 以下の .py）がありません。`);
+  if (here.sha256 !== src.sha256)
+    throw new Error(`選択したコードと、検証したコードが一致しません（検証時 ${src.files}件・${src.sha256.slice(0, 12)}…／現在 ${here.files}件・${here.sha256.slice(0, 12)}…）。別のバージョンの結果は表示しません。`);
+  if (!report.attestation?.ok) throw new Error("検証環境の隔離（外部通信の遮断・試験用DBへの接続）を確認できなかった結果です。防御の確認には使えません。");
+}
 
 export function parseRuntimeReport(raw: unknown): RuntimeReport {
   const r = raw as RuntimeReport;
@@ -191,7 +204,60 @@ export function applyRuntime(graph: SecurityGraph, report: RuntimeReport): { gra
     const staticStatus = hit.runtime?.staticStatus ?? hit.status;
     hit.runtime = { verdict: res.verdict, roles: res.roles, checkId: res.id, planSha256: report.plan_sha256, reportSha256: report.report_sha256,
       environment: report.environment, finishedAt: report.finished_at, staticStatus };
-    hit.status = res.verdict === "defended" ? "verified" : res.verdict === "exploited" ? "exploited" : res.verdict === "review" ? "review" : staticStatus;
+    hit.status = res.verdict === "defended" ? "verified" : res.verdict === "exploited" ? "exploited" : res.verdict === "unauthorized_success" ? "unauthorized"
+      : res.verdict === "review" ? "review" : staticStatus;
   }
   return { graph: { ...graph, a2b: items }, unmatched };
+}
+
+/** Same value as aegis.local_validation.attest.source_manifest: SHA-256 of sorted "path\tsha256(content)" lines over the
+ * Python files under `prefix`, skipping __pycache__ and hidden folders. */
+export async function sourceManifest(files: { path: string; bytes: () => Promise<ArrayBuffer> }[], prefix: string): Promise<{ sha256: string; files: number }> {
+  const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+  const picked = files.filter((f) => f.path.startsWith(prefix) && f.path.endsWith(".py")
+    && !f.path.slice(prefix.length).split("/").some((part) => part === "__pycache__" || part.startsWith(".")));
+  picked.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const lines: string[] = [];
+  for (const f of picked) lines.push(`${f.path}\t${hex(await crypto.subtle.digest("SHA-256", await f.bytes()))}`);
+  return { sha256: hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(lines.join("\n")))), files: lines.length };
+}
+
+/** One runtime check proposed from a static A2B item. Values that need synthetic data are listed, never invented. */
+export type PlanCandidate = {
+  id: string; kind: "authentication" | "object_ownership" | "function_level"; method: string; path: string;
+  expect: Record<string, "allow" | "deny">; allowProof: "marker" | "status";
+  /** path parameters that need the id of a synthetic record (and who owns it) */
+  needs: { param: string; owner: string }[];
+  changes: boolean; reason: string; from: CheckStatus;
+};
+const CHANGING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * Candidates for the runtime plan, most important first: what static analysis flagged (対策が必要・要確認・未確認),
+ * then what it believes is defended (静的に確認), so a runtime run can confirm both. Every candidate has an allowed
+ * baseline and refused roles; a changing request also needs a disposable record and a database probe.
+ */
+export function planCandidates(graph: SecurityGraph, limit = 40): PlanCandidate[] {
+  const order: Partial<Record<CheckStatus, number>> = { action: 0, review: 1, unverified: 2, static_ok: 3 };
+  const items = graph.a2b.filter((a) => a.kind !== "client_database" && order[a.status] !== undefined && a.method !== "WEBSOCKET")
+    .sort((a, b) => (order[a.status]! - order[b.status]!) || Number(b.reachedFrom.length > 0) - Number(a.reachedFrom.length > 0));
+  const out: PlanCandidate[] = [];
+  for (const a of items) {
+    const method = a.method === "ANY" ? "GET" : a.method;
+    const params = [...a.endpoint.matchAll(/\{([A-Za-z_]\w*)\}/g)].map((m) => m[1]);
+    const changes = CHANGING.has(method);
+    const base = { method, path: a.endpoint, changes, from: a.status };
+    if (a.kind === "authentication") {
+      out.push({ ...base, id: `auth:${method}:${a.endpoint}`, kind: "authentication", expect: { subject: "allow", anonymous: "deny" },
+        allowProof: changes ? "status" : "marker", needs: params.map((p) => ({ param: p, owner: "subject" })), reason: a.reason });
+    } else if (a.kind === "object_ownership") {
+      out.push({ ...base, id: `own:${method}:${a.endpoint}`, kind: "object_ownership", expect: { subject: "allow", other_org: "deny", anonymous: "deny" },
+        allowProof: changes ? "status" : "marker", needs: params.map((p) => ({ param: p, owner: "subject" })), reason: a.reason });
+    } else if (a.kind === "function_level") {
+      out.push({ ...base, id: `fl:${method}:${a.endpoint}`, kind: "function_level", expect: { admin: "allow", subject: "deny", anonymous: "deny" },
+        allowProof: "status", needs: params.map((p) => ({ param: p, owner: "admin" })), reason: a.reason });
+    }
+    if (out.length >= limit) break;
+  }
+  return out;
 }

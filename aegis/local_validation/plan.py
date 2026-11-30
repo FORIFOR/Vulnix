@@ -36,6 +36,20 @@ def _loopback(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def _loopback_url(url: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or parts.username or parts.password:
+        raise PlanError("probe must be a plain http(s) URL")
+    host = parts.hostname or ""
+    try:
+        ok = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        ok = host == "localhost"
+    if not ok:
+        raise PlanError("probe must be a loopback URL (the test database emulator)")
+    return url
+
+
 def canonical(plan: dict) -> bytes:
     return json.dumps(plan, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
@@ -89,6 +103,9 @@ def validate(raw: dict) -> dict:
         expect = c.get("expect") or {}
         if not expect or any(r not in norm_roles or e not in EXPECT for r, e in expect.items()):
             raise PlanError(f"check {cid}: expect maps known roles to allow/deny")
+        # a denial proves nothing unless a legitimate caller succeeds on the same request
+        if "allow" not in expect.values() or "deny" not in expect.values():
+            raise PlanError(f"check {cid}: needs at least one allowed and one refused role")
         allow_proof = c.get("allow_proof", "marker")
         if allow_proof not in ("marker", "status"):
             raise PlanError(f"check {cid}: allow_proof is marker or status")
@@ -96,11 +113,20 @@ def validate(raw: dict) -> dict:
             raise PlanError(f"check {cid}: an allowed baseline needs a marker (or allow_proof: status) to prove the route works")
         if method != "GET" and method != "HEAD" and not c.get("disposable"):
             raise PlanError(f"check {cid}: changing requests run only on disposable synthetic records")
+        state = c.get("state")
+        if state is not None:
+            if not isinstance(state, dict):
+                raise PlanError(f"check {cid}: state must be an object")
+            _loopback_url(str(state.get("probe", "")))
+            if state.get("probe_auth") not in (None, "emulator-owner"):
+                raise PlanError(f"check {cid}: probe_auth is emulator-owner or absent")
+        if method not in ("GET", "HEAD") and state is None:
+            raise PlanError(f"check {cid}: a changing request needs a state probe of the test database")
         body = c.get("body")
         if body is not None and not isinstance(body, dict):
             raise PlanError(f"check {cid}: body must be a JSON object")
         out.append({"id": cid, "kind": kind, "method": method, "path": path, "params": {k: str(v) for k, v in params.items()},
-                    "marker": marker, "allow_proof": allow_proof, "expect": dict(expect), "body": body, "disposable": bool(c.get("disposable")),
+                    "state": state, "marker": marker, "allow_proof": allow_proof, "expect": dict(expect), "body": body, "disposable": bool(c.get("disposable")),
                     "source": c.get("source") if isinstance(c.get("source"), dict) else None})
     return {"version": 1, "title": str(raw.get("title", ""))[:200], "target": target, "roles": norm_roles, "checks": out,
             "environment": str(raw.get("environment", ""))[:200]}

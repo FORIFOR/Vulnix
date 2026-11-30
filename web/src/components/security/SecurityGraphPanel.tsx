@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { applyRuntime, parseRuntimeReport, type A2BItem, type A2BKind, type CheckStatus, type RuntimeReport, type SecurityGraph } from "@/lib/security-graph/graph";
+import { useCallback, useMemo, useState } from "react";
+import { RuntimeValidation } from "./RuntimeValidation";
+import { applyRuntime, checkRuntimeBinding, parseRuntimeReport, planCandidates, type A2BItem, type A2BKind, type CheckStatus, type RuntimeReport, type SecurityGraph } from "@/lib/security-graph/graph";
 
 /** Static results never claim "防御確認済み": that label is reserved for runtime evidence. */
 export const CHECK_LABEL: Record<CheckStatus, string> = {
-  action: "対策が必要", review: "要確認", static_ok: "静的に確認", unverified: "未確認", not_applicable: "対象外", verified: "防御確認済み", exploited: "攻撃成立",
+  action: "対策が必要", review: "要確認", static_ok: "静的に確認", unverified: "未確認", not_applicable: "対象外", verified: "防御確認済み", exploited: "攻撃成立", unauthorized: "権限外の要求が成功",
 };
 const CHECK_STYLE: Record<CheckStatus, string> = {
   action: "bg-red-50 text-red-800 ring-red-200 dark:bg-red-950 dark:text-red-200 dark:ring-red-900",
@@ -15,15 +16,16 @@ const CHECK_STYLE: Record<CheckStatus, string> = {
   not_applicable: "bg-white text-zinc-400 ring-zinc-200 dark:bg-zinc-950 dark:text-zinc-500 dark:ring-zinc-800",
   verified: "bg-green-50 text-green-800 ring-green-200 dark:bg-green-950 dark:text-green-200 dark:ring-green-900",
   exploited: "bg-red-700 text-white ring-red-800 dark:bg-red-700 dark:text-white dark:ring-red-500",
+  unauthorized: "bg-red-100 text-red-900 ring-red-400 dark:bg-red-950 dark:text-red-100 dark:ring-red-700",
 };
 const KIND_LABEL: Record<A2BKind, string> = { authentication: "認証", object_ownership: "所有者・組織の確認（BOLA/IDOR）", function_level: "管理者権限（BFLA）", client_database: "DB直接アクセス" };
 const COLUMNS: A2BKind[] = ["authentication", "object_ownership", "function_level"];
-const rank: Record<CheckStatus, number> = { exploited: -1, action: 0, review: 1, unverified: 2, static_ok: 3, verified: 4, not_applicable: 5 };
+const rank: Record<CheckStatus, number> = { exploited: -1, unauthorized: -1, action: 0, review: 1, unverified: 2, static_ok: 3, verified: 4, not_applicable: 5 };
 const ROLE_LABEL: Record<string, string> = { subject: "所有者（本人）", same_org: "同じ組織の別利用者", other_org: "別の利用者・別組織", member: "一般利用者", admin: "管理者", anonymous: "未認証" };
 const RUNTIME_LABEL: Record<string, string> = { allowed: "許可（期待どおり）", baseline_failed: "本人も取得できない（検証不成立）", defended: "拒否・データなし",
-  exploited: "保護対象データを取得できた", review: "受理されたがデータは返らず（要確認）", inconclusive: "判定できない（認証情報の拒否・タイムアウト等）" };
+  exploited: "保護対象データを取得できた", succeeded: "拒否されるべき要求が成功（データ取得・変更は未確認）", review: "受理されたがデータは返らず（要確認）", inconclusive: "判定できない（認証情報の拒否・タイムアウト等）" };
 
-export function SecurityGraphPanel({ graph: staticGraph }: { graph: SecurityGraph }) {
+export function SecurityGraphPanel({ graph: staticGraph, files = [] }: { graph: SecurityGraph; files?: File[] }) {
   const [runtime, setRuntime] = useState<{ graph: SecurityGraph; report: RuntimeReport; unmatched: RuntimeReport["results"] } | null>(null);
   const [runtimeError, setRuntimeError] = useState("");
   const [onlyExploited, setOnlyExploited] = useState(false);
@@ -31,6 +33,13 @@ export function SecurityGraphPanel({ graph: staticGraph }: { graph: SecurityGrap
   const [onlyReached, setOnlyReached] = useState(graph.stats.reachable > 0);
   const [onlyOpen, setOnlyOpen] = useState(true);
   const [picked, setPicked] = useState<A2BItem | null>(null);
+  // a run finished in the registered isolated environment: apply its evidence (code match and isolation are re-checked)
+  const onRuntime = useCallback((report: RuntimeReport | null) => {
+    if (!report) return;
+    void checkRuntimeBinding(report, files.map((f) => ({ path: f.webkitRelativePath || f.name, bytes: () => f.arrayBuffer() })))
+      .then(() => { setRuntime({ ...applyRuntime(staticGraph, report), report }); setRuntimeError(""); setOnlyOpen(false); setOnlyReached(false); })
+      .catch((e: unknown) => setRuntimeError(e instanceof Error ? e.message : "検証結果を表示できません。"));
+  }, [files, staticGraph]);
   // one row per endpoint, one cell per check kind
   const rows = useMemo(() => {
     const by = new Map<string, Partial<Record<A2BKind, A2BItem>>>();
@@ -77,11 +86,14 @@ export function SecurityGraphPanel({ graph: staticGraph }: { graph: SecurityGrap
       <div className="space-y-2 rounded-xl border border-zinc-200 p-3 text-sm dark:border-zinc-800">
         <p className="font-medium">隔離環境での実行時検証</p>
         {runtime ? <>
-          <p role="status">攻撃成立 {counts.exploited ?? 0}件 ・ 防御確認済み {counts.verified ?? 0}件 ・ 実測で要確認 {graph.a2b.filter((a) => a.runtime?.verdict === "review").length}件 ・ 実測できず {graph.a2b.filter((a) => a.runtime?.verdict === "unverified").length}件（静的な結果のまま）</p>
+          <p role="status">攻撃成立（データ取得・改変を確認） {counts.exploited ?? 0}件 ・ 権限外の要求が成功（漏洩は未実証） {counts.unauthorized ?? 0}件 ・ 防御確認済み {counts.verified ?? 0}件 ・ 実測で要確認 {graph.a2b.filter((a) => a.runtime?.verdict === "review").length}件 ・ 実測できず {graph.a2b.filter((a) => a.runtime?.verdict === "unverified").length}件（静的な結果のまま）</p>
           <p className="text-xs text-zinc-500">検証環境：{runtime.report.environment || "記載なし"} ／ 検証先 {runtime.report.target} ／ 計画 SHA-256 {runtime.report.plan_sha256.slice(0, 12)}… ／ 結果 SHA-256 {runtime.report.report_sha256.slice(0, 12)}… ／ {new Date(runtime.report.finished_at).toLocaleString()}</p>
           {runtime.unmatched.length > 0 && <p className="text-xs text-zinc-500">静的解析の項目に対応しない検証結果 {runtime.unmatched.length}件：{runtime.unmatched.slice(0, 5).map((u) => `${u.method} ${u.path}`).join("、")}</p>}
           <button type="button" className="text-xs underline" onClick={() => { setRuntime(null); setOnlyExploited(false); }}>実行時検証の結果を外す</button>
         </> : <p className="text-xs text-zinc-500">まだ読み込んでいません。上の項目はすべて静的解析の結果で、攻撃が成立するか・防御できるかは実測していません。</p>}
+        <RuntimeValidation files={files} onResult={onRuntime} />
+        <PlanCandidates graph={staticGraph} />
+        <details className="text-xs"><summary className="cursor-pointer text-zinc-500">別の端末で得た検証結果を読み込む</summary>
         <label className="block text-xs">検証結果（vulnix.runtime_a2b.v1 の JSON）を読み込む
           <input type="file" accept=".json,application/json" className="mt-1 block w-full text-xs" onChange={async (event) => {
             const file = event.target.files?.[0]; event.target.value = "";
@@ -89,14 +101,15 @@ export function SecurityGraphPanel({ graph: staticGraph }: { graph: SecurityGrap
             try {
               if (file.size > 4 * 1024 * 1024) throw new Error("4 MB を超えるファイルは読み込めません。");
               const report = parseRuntimeReport(JSON.parse(await file.text()));
+              await checkRuntimeBinding(report, files.map((f) => ({ path: f.webkitRelativePath || f.name, bytes: () => f.arrayBuffer() })));
               const applied = applyRuntime(staticGraph, report);
               setRuntime({ ...applied, report }); setRuntimeError(""); setOnlyOpen(false); setOnlyReached(false);
             } catch (e) { setRuntimeError(e instanceof Error ? e.message : "読み込めませんでした。"); }
           }} />
-        </label>
+        </label></details>
         {runtimeError && <p role="alert" className="text-xs text-red-700 dark:text-red-300">{runtimeError}</p>}
       </div>
-      <p className="text-sm" role="status">全APIの確認項目：{(["exploited", "action", "review", "unverified", "static_ok", "verified", "not_applicable"] as CheckStatus[]).map((s) => `${CHECK_LABEL[s]} ${counts[s] ?? 0}件`).join(" ・ ")}</p>
+      <p className="text-sm" role="status">全APIの確認項目：{(["exploited", "unauthorized", "action", "review", "unverified", "static_ok", "verified", "not_applicable"] as CheckStatus[]).map((s) => `${CHECK_LABEL[s]} ${counts[s] ?? 0}件`).join(" ・ ")}</p>
       {lanes.length > 0 && <div aria-label="画面からAPI・認証・認可・データへの経路" className="space-y-2">
         <div className="hidden grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)] gap-2 px-1 text-xs text-zinc-500 md:grid"><span>画面</span><span>API</span><span>認証</span><span>認可（所有者・権限）</span></div>
         {lanes.map((l) => <div key={l.key} className="grid grid-cols-1 gap-1 rounded-xl border border-zinc-200 p-2 text-sm md:grid-cols-[minmax(0,1.1fr)_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)] md:items-center md:gap-2 dark:border-zinc-800">
@@ -141,7 +154,7 @@ export function SecurityGraphPanel({ graph: staticGraph }: { graph: SecurityGrap
             <thead><tr className="text-zinc-500"><th className="py-1 pr-2 font-medium">試験アカウント</th><th className="py-1 pr-2 font-medium">期待</th><th className="py-1 pr-2 font-medium">実測</th><th className="py-1 font-medium">判定</th></tr></thead>
             <tbody>{Object.entries(picked.runtime.roles).map(([role, r]) => <tr key={role} className="border-t border-zinc-100 dark:border-zinc-800">
               <td className="py-1 pr-2">{ROLE_LABEL[role] ?? role}</td><td className="py-1 pr-2">{r.expect === "allow" ? "許可" : "拒否"}</td>
-              <td className="py-1 pr-2 tabular-nums">{r.status ?? "応答なし"}{r.marker_seen ? "・試験データあり" : ""}</td><td className={`py-1 ${r.verdict === "exploited" ? "font-semibold text-red-700 dark:text-red-300" : ""}`}>{r.verdict === "exploited" && !r.marker_seen ? "拒否されるべき要求が成功した" : RUNTIME_LABEL[r.verdict] ?? r.verdict}</td></tr>)}</tbody>
+              <td className="py-1 pr-2 tabular-nums">{r.status ?? "応答なし"}{r.marker_seen ? "・試験データあり" : ""}{r.state_changed === true ? "・DB変更あり" : r.state_changed === false ? "・DB変更なし" : ""}</td><td className={`py-1 ${r.verdict === "exploited" ? "font-semibold text-red-700 dark:text-red-300" : ""}`}>{r.verdict === "exploited" && r.state_changed ? "試験用DBのデータが変更された" : RUNTIME_LABEL[r.verdict] ?? r.verdict}</td></tr>)}</tbody>
           </table></div>
         </div> : picked.runtimeCheck && <p className="text-zinc-600 dark:text-zinc-400">実行時に確かめる方法（隔離環境・試験データ）：{picked.runtimeCheck}</p>}
       </div>}
@@ -159,4 +172,20 @@ function Chip({ item, onPick, active, prefix }: { item: A2BItem; onPick: (i: A2B
   return <button type="button" onClick={() => onPick(item)} aria-pressed={active}
     className={`whitespace-nowrap rounded-md px-2 py-1 text-xs ring-1 ${CHECK_STYLE[item.status]} ${active ? "outline outline-2 outline-offset-1 outline-zinc-900 dark:outline-zinc-100" : ""}`}>
     <span className="md:hidden">{prefix}</span>{CHECK_LABEL[item.status]}</button>;
+}
+
+function PlanCandidates({ graph }: { graph: SecurityGraph }) {
+  const list = useMemo(() => planCandidates(graph), [graph]);
+  if (!list.length) return null;
+  const needData = list.filter((c) => c.needs.length).length;
+  const download = () => {
+    const blob = new Blob([JSON.stringify({ kind: "vulnix.runtime_plan_candidates.v1", candidates: list }, null, 1)], { type: "application/json" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "runtime-plan-candidates.json"; a.click(); URL.revokeObjectURL(a.href);
+  };
+  return <details className="text-xs">
+    <summary className="cursor-pointer">静的解析から作った検証計画の候補 {list.length}件（合成データの準備が必要 {needData}件・データを変更する要求 {list.filter((c) => c.changes).length}件）</summary>
+    <p className="mt-1 text-zinc-500">各候補は「許可される利用者が成功すること」と「拒否されるべき利用者が拒否されること」を組で確かめます。IDを指定するAPIは、所有者を決めた合成データが必要です。データを変更する要求は使い捨ての記録と試験用DBの状態確認が必要です。</p>
+    <ul className="mt-1 space-y-0.5">{list.slice(0, 15).map((c) => <li key={c.id}><code><bdi>{c.method} {c.path}</bdi></code>（{c.kind === "authentication" ? "認証" : c.kind === "object_ownership" ? "所有者" : "管理者権限"}・静的解析「{CHECK_LABEL[c.from]}」{c.needs.length ? `・合成データ: ${c.needs.map((n) => n.param).join(", ")}` : ""}）</li>)}</ul>
+    <button type="button" className="mt-1 underline" onClick={download}>候補をJSONで保存（隔離環境の準備に使う）</button>
+  </details>;
 }

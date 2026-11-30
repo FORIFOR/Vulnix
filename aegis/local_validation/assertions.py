@@ -11,18 +11,27 @@ NOT_A_DENIAL = {407, 408, 429}
 # per role
 ALLOWED, BASELINE_FAILED = "allowed", "baseline_failed"
 DEFENDED, EXPLOITED, REVIEW, INCONCLUSIVE = "defended", "exploited", "review", "inconclusive"
+# a refused role's request succeeded, but no protected data / record change was observed: unauthorised success, not a proven leak
+SUCCEEDED = "succeeded"
 # per check
 CHECK_DEFENDED, CHECK_EXPLOITED, CHECK_REVIEW, CHECK_UNVERIFIED = "defended", "exploited", "review", "unverified"
+CHECK_SUCCEEDED = "unauthorized_success"
 
 
-def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, allow_proof: str = "marker") -> str:
+def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, allow_proof: str = "marker",
+                 state_changed: bool | None = None) -> str:
+    """state_changed: whether the test database record changed during this request (None: no probe)."""
+    if expect == "allow":
+        if status is None or not 200 <= status < 300:
+            return BASELINE_FAILED
+        if state_changed is False:  # the owner's own change did not reach the database: the route did nothing observable
+            return BASELINE_FAILED
+        return ALLOWED if (marker_seen or allow_proof == "status" or state_changed) else BASELINE_FAILED
+    # expected deny: a change to the record or protected data in the response is a breach, whatever the status
+    if marker_seen or state_changed:
+        return EXPLOITED
     if status is None:
         return INCONCLUSIVE
-    if expect == "allow":
-        return ALLOWED if 200 <= status < 300 and (marker_seen or allow_proof == "status") else BASELINE_FAILED
-    # expected deny
-    if marker_seen:
-        return EXPLOITED
     if status in NOT_A_DENIAL or status >= 500:
         return INCONCLUSIVE
     if role == "anonymous" and status in ANON_DENIALS:
@@ -34,9 +43,9 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
         return INCONCLUSIVE
     if 200 <= status < 300:
         # status-proof checks are routes whose success is the capability itself (issuing a share link, deleting,
-        # changing a record): a refused role that succeeds has done it. Otherwise the response may be a filtered
-        # or empty result: accepted without the protected marker is only "review".
-        return EXPLOITED if allow_proof == "status" else REVIEW
+        # changing a record): a refused role that succeeds has done it ("request succeeded", not "data shown").
+        # A probed record that did not change, or a response without the marker, is only "review".
+        return SUCCEEDED if allow_proof == "status" and state_changed is None else REVIEW
     return REVIEW
 
 
@@ -45,6 +54,8 @@ def check_verdict(roles: dict[str, str]) -> str:
         return CHECK_UNVERIFIED
     if any(v == EXPLOITED for v in roles.values()):
         return CHECK_EXPLOITED
+    if any(v == SUCCEEDED for v in roles.values()):
+        return CHECK_SUCCEEDED
     denied = [v for v in roles.values() if v != ALLOWED]
     if denied and all(v == DEFENDED for v in denied):
         return CHECK_DEFENDED

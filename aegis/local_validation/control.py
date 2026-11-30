@@ -1,0 +1,309 @@
+"""Per-organization approval, execution and stop of runtime A2B verification in a registered isolated environment.
+
+The same rules as the reviewed local defence checks:
+- a request is bound to the plan digest and the source digest the environment holds right now;
+- a different, registered approver must approve it; only the requester starts it, within the approval window;
+- every step is written to the audit log first; the approval is single use;
+- the run stops when the requester cancels, an approver cancels, the assessment is paused/stopped (emergency stop)
+  or either authority ends.
+Environments are registered by the operator in a 0600 JSON file (never from a request): which VM, which plan,
+which source folder. Requests only carry digests and identifiers.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import threading
+import time
+from contextlib import contextmanager
+from copy import deepcopy
+from pathlib import Path
+
+from ..policy import PolicyError
+from ..runtime import RuntimeLimitError
+
+ACTION_PREFIX = "runtime_validation:"
+APPROVAL_TTL = 600
+RUN_LIMIT = 900
+ACTIVE_RUNS = threading.BoundedSemaphore(1)
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+SAFE = re.compile(r"^[A-Za-z0-9_./~-]{1,200}$")
+FIELDS = ("org", "id", "title", "vm", "workdir", "plan", "source", "source_prefix", "seed", "tokens", "prepare")
+
+
+def load_environments(path: Path) -> dict[str, dict[str, dict]]:
+    """{org: {env_id: env}} from an operator-owned 0600 file."""
+    st = path.stat()
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise ValueError("runtime validation registry must not be readable by other users (chmod 600)")
+    out: dict[str, dict[str, dict]] = {}
+    for e in json.loads(path.read_text()):
+        if set(e) != set(FIELDS):
+            raise ValueError("runtime validation environment has unexpected fields")
+        for k in ("vm", "workdir", "plan", "source", "seed", "tokens"):
+            if not SAFE.match(str(e[k])):
+                raise ValueError(f"unsafe {k} in runtime validation environment")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", e["id"]) or not re.fullmatch(r"[\w./-]{0,40}", e["source_prefix"]):
+            raise ValueError("bad environment id or prefix")
+        if not re.fullmatch(r"[A-Za-z0-9_./~ -]{0,200}", e["prepare"]):
+            raise ValueError("unsafe prepare command")
+        out.setdefault(e["org"], {})[e["id"]] = e
+    return out
+
+
+def limactl_shell(vm: str, script: str, timeout: float) -> tuple[int, str]:
+    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-lc", script], capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout
+
+
+def limactl_spawn(vm: str, script: str) -> subprocess.Popen:
+    return subprocess.Popen(["limactl", "shell", vm, "--", "bash", "-lc", script], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+
+
+class RuntimeValidationControl:
+    def __init__(self, service, environments: dict[str, dict], *, shell=None, spawn=None):
+        self.service = service
+        self.environments = environments
+        # looked up at call time so a deployment (or a test) can replace how the VM is reached
+        self.shell = shell or (lambda *a: limactl_shell(*a))
+        self.spawn = spawn or (lambda *a: limactl_spawn(*a))
+        self.described: dict[str, dict] = {}
+        self.job = None
+
+    # ---- what the environment holds now -------------------------------------------------------------------------
+    def describe(self, env_id: str, refresh: bool = False) -> dict:
+        env = self.environments[env_id]
+        if not refresh and env_id in self.described:
+            return self.described[env_id]
+        script = (f"cd {env['workdir']} && python3 -m aegis.local_validation.runner {env['plan']} && "
+                  f"python3 -c 'import json,sys; from aegis.local_validation.attest import source_manifest; "
+                  f"print(json.dumps(source_manifest(sys.argv[1], sys.argv[2])))' {env['source']} '{env['source_prefix']}'")
+        rc, out = self.shell(env["vm"], script, 120)
+        if rc != 0:
+            raise ValueError("隔離環境に接続できないか、検証計画が用意されていません")
+        decoder = json.JSONDecoder()
+        shown, end = decoder.raw_decode(out.strip())
+        source = json.loads(out.strip()[end:].strip())
+        d = {"plan": shown["plan"], "plan_sha256": shown["plan_sha256"], "source": source, "checked_at": time.time()}
+        self.described[env_id] = d
+        return d
+
+    def _enabled(self):
+        svc = self.service
+        return (svc.gateway.state.value == "running" and svc.a.state not in ("paused", "stopped")
+                and not svc._persist_error and not svc.system_status()["unstopped_workers"])
+
+    def view(self):
+        svc = self.service
+        with svc._lock:
+            job = self.job
+            public = None
+            if job is not None:
+                public = {k: job[k] for k in ("id", "environment", "requester", "status", "receipt", "plan_sha256", "source_sha256", "started_at", "finished_at")}
+                approval = svc.a.approvals.get(job["id"])
+                public["approval"] = deepcopy(approval)
+                if job["status"] == "waiting" and (not approval or approval["status"] == "rejected"
+                        or time.monotonic() >= job["deadline"] or job["generation"] != svc._run_generation):
+                    public["status"] = "expired"
+            envs = [{"id": e["id"], "title": e["title"], "described": self.described.get(e["id"])} for e in self.environments.values()]
+            return {"environments": envs, "job": public, "available": self._enabled(), "assessment": svc.a.id}
+
+    # ---- lifecycle ------------------------------------------------------------------------------------------------
+    def request(self, env_id, plan_sha256, source_sha256, actor, authority):
+        if env_id not in self.environments or not HEX64.match(str(plan_sha256)) or not HEX64.match(str(source_sha256)):
+            raise ValueError("対応する隔離検証環境がありません")
+        now = self.describe(env_id, refresh=True)
+        if now["plan_sha256"] != plan_sha256 or now["source"]["sha256"] != source_sha256:
+            raise ValueError("隔離環境の検証計画または対象コードが、表示した内容と一致しません")
+        svc = self.service
+        with authority.lease(), svc._lock:
+            if not self._enabled():
+                raise ValueError("停止中か、前の検証の回収を確認できません")
+            if self.job is not None:
+                old = self.job
+                approval = svc.a.approvals.get(old["id"], {})
+                active = old["status"] in ("running", "cancelling") or (
+                    old["status"] == "waiting" and old["generation"] == svc._run_generation
+                    and approval.get("status") != "rejected" and time.monotonic() < old["deadline"])
+                if active:
+                    raise ValueError("既存の検証依頼を完了または中断してください")
+                if approval.get("approval_ref"):
+                    svc.approval_store.revoke(approval["approval_ref"])
+                svc.a.approvals.pop(old["id"], None)
+            aid = "req_" + secrets.token_hex(16)
+            action = ACTION_PREFIX + plan_sha256
+            svc._audit_first("runtime_validation.requested", request=aid, actor=actor, environment=env_id,
+                             plan_sha256=plan_sha256, source_sha256=source_sha256)
+            svc.a.approvals[aid] = {"id": aid, "action": action, "risk_level": "L2", "title": "隔離環境での実行時検証（A2B）",
+                                    "description": f"{self.environments[env_id]['title']} ／ 計画 SHA-256 {plan_sha256} ／ コード SHA-256 {source_sha256} ／ "
+                                                   f"{len(now['plan']['checks'])}項目・合成データ・外部通信遮断",
+                                    "status": "pending", "decided_by": None, "decided_at": None, "approval_ref": None,
+                                    "local_requester": actor, "runtime_validation": True}
+            self.job = {"id": aid, "environment": env_id, "requester": actor, "authority": authority, "approver_authority": None,
+                        "status": "waiting", "receipt": None, "plan_sha256": plan_sha256, "source_sha256": source_sha256,
+                        "deadline": time.monotonic() + APPROVAL_TTL, "generation": svc._run_generation,
+                        "cancel": threading.Event(), "proc": None, "started_at": None, "finished_at": None}
+            svc._publish_approval(aid)
+
+    def _waiting(self, aid):
+        job = self.job
+        if (not job or aid != job["id"] or job["status"] != "waiting" or not self._enabled()
+                or job["generation"] != self.service._run_generation or time.monotonic() >= job["deadline"]):
+            raise ValueError("実行依頼が失効しました")
+        return job
+
+    def decide(self, aid, decision, actor, approver_class, authority):
+        svc = self.service
+        with authority.lease(), svc._lock:
+            job = self._waiting(aid)
+            svc.decide_approval(aid, decision, actor, approver_class=approver_class, local=True)
+            if decision == "approve":
+                job["approver_authority"] = authority
+
+    def start(self, aid, actor, authority):
+        svc = self.service
+        with authority.lease(), svc._lock:
+            job = self._waiting(aid)
+            record = svc.a.approvals[aid]
+            if actor != job["requester"] or record["status"] != "approved" or not job["approver_authority"]:
+                raise ValueError("依頼者と独立した承認責任者の承認が必要です")
+            with job["authority"].lease(), job["approver_authority"].lease():
+                approval = record["approval_ref"]
+                svc.approval_store.check(approval, "eng_demo", "lab", record["action"])
+                if not ACTIVE_RUNS.acquire(blocking=False):
+                    raise ValueError("隔離検証が実行中です")
+                try:
+                    svc._audit_first("runtime_validation.started", request=aid, actor=actor, approval=approval,
+                                     approver=record["decided_by"], action=record["action"])
+                    job["run_id"] = secrets.token_hex(16)
+                    job["status"] = "running"
+                    job["started_at"] = time.time()
+                    threading.Thread(target=self._execute, args=(job, authority, approval), name="runtime-validation", daemon=True).start()
+                except BaseException:
+                    ACTIVE_RUNS.release()
+                    job["status"] = "failed"
+                    svc.approval_store.revoke(approval)
+                    raise
+
+    def cancel(self, aid, actor, approver):
+        svc = self.service
+        with svc._lock:
+            job = self.job
+            if not job or aid != job["id"] or (actor != job["requester"] and not approver):
+                raise ValueError("中断できる実行がありません")
+            if job["status"] not in ("waiting", "running", "cancelling"):
+                return
+            approval = svc.a.approvals.get(aid, {})
+            if approval.get("approval_ref"):
+                svc.approval_store.revoke(approval["approval_ref"])
+            was_waiting = job["status"] == "waiting"
+            job["status"] = "cancelled" if was_waiting else "cancelling"
+            job["cancel"].set()
+            audit_error = svc._audit_reduction("runtime_validation.cancelled", request=aid, actor=actor)
+            if was_waiting and approval.get("status") == "pending":
+                audit_error = svc._decide(aid, "reject", actor) or audit_error
+        self._kill(job)
+        if audit_error:
+            raise audit_error
+
+    def _kill(self, job):
+        proc = job.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        env = self.environments.get(job["environment"])
+        if env:  # the runner inside the VM too (the bracket keeps pkill from matching its own command line)
+            try:
+                self.shell(env["vm"], "pkill -f '[a]egis.local_validation.runner' || true", 30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    def _execute(self, job, starter, approval):
+        svc = self.service
+        env = self.environments[job["environment"]]
+        done = threading.Event()
+        requester, approver = job["authority"], job["approver_authority"]
+
+        def permit():
+            if (job["cancel"].is_set() or job["generation"] != svc._run_generation
+                    or svc.gateway.state.value != "running" or svc.a.state in ("paused", "stopped")
+                    or time.monotonic() >= job["deadline"] + RUN_LIMIT):
+                raise RuntimeLimitError("runtime validation authority ended")
+
+        @contextmanager
+        def lease():
+            with requester.lease(), starter.lease(), approver.lease():
+                permit()
+                yield
+
+        def watch():
+            while not done.wait(0.2):
+                try:
+                    with lease():
+                        pass
+                except (PolicyError, RuntimeLimitError, PermissionError, RuntimeError, ValueError):
+                    job["cancel"].set()
+                    self._kill(job)
+                    return
+
+        report, out = None, ""
+        monitor = threading.Thread(target=watch, name="runtime-validation-authority", daemon=True)
+        try:
+            monitor.start()
+            with lease():
+                pass
+            tmp = f"/tmp/vx-run-{job['run_id']}.json"
+            script = (f"cd {env['workdir']} && {env['prepare'] or 'true'} > /dev/null 2>&1 && set -a && . {env['tokens']} && set +a && "
+                      f"python3 -m aegis.local_validation.runner {env['plan']} --approve {job['plan_sha256']} --source {env['source']} "
+                      f"--source-prefix '{env['source_prefix']}' --seed {env['seed']} --out {tmp} > /dev/null; cat {tmp}; rm -f {tmp}")
+            proc = self.spawn(env["vm"], script)
+            job["proc"] = proc
+            try:
+                out, _ = proc.communicate(timeout=RUN_LIMIT)
+            except subprocess.TimeoutExpired:
+                self._kill(job)
+                out = ""
+            if not job["cancel"].is_set() and out.strip():
+                report = json.loads(out)
+        except (PolicyError, RuntimeLimitError, PermissionError, RuntimeError, ValueError, OSError):
+            report = None
+        finally:
+            done.set()
+            try:
+                with lease(), svc._lock:
+                    record = svc.a.approvals.get(job["id"], {})
+                    svc.approval_store.check(approval, "eng_demo", "lab", record["action"])
+                    if report is None:
+                        raise ValueError("no report")
+                    src = (report.get("bindings") or {}).get("source") or {}
+                    if report.get("plan_sha256") != job["plan_sha256"] or src.get("sha256") != job["source_sha256"]:
+                        raise ValueError("observed plan or code differs from the approval")
+                    receipt = {"run_id": job["run_id"], "request": job["id"], "approval": approval, "approved_by": record["decided_by"],
+                               "requester": job["requester"], "assessment": svc.a.id, "environment": job["environment"], "result": report}
+                    import hashlib
+                    digest = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
+                    svc._audit_first("runtime_validation.finished", request=job["id"], run=job["run_id"], approval=approval,
+                                     receipt_sha256=digest, summary=report.get("summary"), isolated=bool((report.get("attestation") or {}).get("ok")))
+                    job["receipt"] = {**receipt, "receipt_sha256": digest}
+                    job["status"] = "completed"
+            except Exception:
+                with svc._lock:
+                    job["status"] = "cancelled" if (job["cancel"].is_set() or job["generation"] != svc._run_generation
+                                                    or svc.a.state in ("paused", "stopped")) else "failed"
+            finally:
+                ACTIVE_RUNS.release()
+                with svc._lock:
+                    job["finished_at"] = time.time()
+                    job["proc"] = None
+                    svc.approval_store.revoke(approval)
+                    job["authority"] = None
+                    job["approver_authority"] = None

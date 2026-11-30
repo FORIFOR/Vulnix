@@ -8,7 +8,7 @@ const tr = (name, map = {}) => {
   return `data:text/javascript;base64,${Buffer.from(ts.transpileModule(s, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText).toString("base64")}`;
 };
 const { analyzeFrontend, nextRoutePath } = await import(tr("security-graph/frontendAnalyzer", { typescript: import.meta.resolve("typescript") }));
-const { buildSecurityGraph, matchCall, segments, applyRuntime, parseRuntimeReport } = await import(tr("security-graph/graph"));
+const { buildSecurityGraph, matchCall, segments, applyRuntime, parseRuntimeReport, sourceManifest, checkRuntimeBinding, planCandidates } = await import(tr("security-graph/graph"));
 const fe = (files) => analyzeFrontend(Object.entries(files).map(([path, text]) => ({ path, text })));
 const route = (o) => ({ method: "GET", file: "app/r.py", line: 1, func: "f", auth: "依存関係（Depends）", admin: false, idParams: [], ownership: null, writes: false, idorFlagged: false, ...o });
 
@@ -119,4 +119,39 @@ test("runtime evidence: only a measured result makes an item defended or exploit
   assert.deepEqual(unmatched.map((u) => u.id), ["d"]);
   assert.throws(() => parseRuntimeReport({ ...report, target: "http://10.0.0.2:8000" }));
   assert.throws(() => parseRuntimeReport({ kind: "other" }));
+});
+
+test("runtime results are shown only for the same source code and an attested isolated environment", async () => {
+  const file = (path, text) => ({ path, bytes: async () => new TextEncoder().encode(text).buffer });
+  const files = [file("app/routes/b.py", "b = 1\n"), file("app/a-b/x.py", "x\n"), file("app/a/x.py", "y\n"), file("app/__pycache__/c.py", "junk"), file("web/page.tsx", "")];
+  const m = await sourceManifest(files, "app/");
+  assert.equal(m.files, 3);
+  // the same algorithm as aegis.local_validation.attest.source_manifest (code-point order of the path string)
+  const { createHash } = await import("node:crypto");
+  const h = (s) => createHash("sha256").update(s).digest("hex");
+  const lines = [["app/a-b/x.py", "x\n"], ["app/a/x.py", "y\n"], ["app/routes/b.py", "b = 1\n"]].map(([p, c]) => `${p}\t${h(c)}`).join("\n");
+  assert.equal(m.sha256, h(lines));
+  const report = { kind: "vulnix.runtime_a2b.v1", plan_sha256: "p", report_sha256: "r", target: "http://127.0.0.1:8000", environment: "vm", finished_at: "x", results: [],
+    attestation: { ok: true }, bindings: { source: { sha256: m.sha256, files: 3, prefix: "app/" }, plan_sha256: "p", attestation_sha256: "a" } };
+  await checkRuntimeBinding(report, files);
+  await assert.rejects(checkRuntimeBinding(report, [...files.slice(0, 2), file("app/a/x.py", "changed\n")]), /一致しません/);
+  await assert.rejects(checkRuntimeBinding({ ...report, bindings: undefined }, files), /ハッシュがありません/);
+  await assert.rejects(checkRuntimeBinding({ ...report, attestation: { ok: false } }, files), /隔離/);
+});
+
+test("plan candidates: flagged items first, every candidate pairs an allowed baseline with refused roles, synthetic data needs are listed", () => {
+  const g = buildSecurityGraph(null, [
+    route({ path: "/ok/{id}", idParams: ["id"], ownership: true }),
+    route({ method: "DELETE", path: "/bad/{doc_id}", idParams: ["doc_id"], ownership: false, writes: true }),
+    route({ path: "/admin/stats", admin: true }),
+    route({ path: "/open", auth: null }),
+  ]);
+  const c = planCandidates(g);
+  assert.equal(c[0].from, "action");
+  for (const x of c) {
+    assert.ok(Object.values(x.expect).includes("allow") && Object.values(x.expect).includes("deny"), x.id);
+  }
+  const del = c.find((x) => x.method === "DELETE" && x.kind === "object_ownership");
+  assert.deepEqual([del.changes, del.allowProof, del.needs], [true, "status", [{ param: "doc_id", owner: "subject" }]]);
+  assert.ok(c.some((x) => x.kind === "function_level" && x.expect.admin === "allow"));
 });

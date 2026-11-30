@@ -18,7 +18,9 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from . import assertions
+from urllib.parse import urlsplit
+
+from . import assertions, attest
 from .plan import PlanError, digest, validate
 
 MAX_BODY = 2 * 1024 * 1024
@@ -61,7 +63,27 @@ def _request(opener, target: str, check: dict, token: str | None, timeout: float
         return None, b"", time.monotonic() - started
 
 
-def run(plan: dict, env: dict[str, str], timeout: float = 15.0) -> dict:
+def _probe(opener, state: dict | None, timeout: float) -> str | None:
+    """Digest of the test-database record the check may change (status + body), or None without a probe."""
+    if not state:
+        return None
+    req = urllib.request.Request(state["probe"], method="GET")
+    if state.get("probe_auth") == "emulator-owner":
+        req.add_header("Authorization", "Bearer owner")  # the Firestore emulator's own admin access, not a credential
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            body, status = r.read(MAX_BODY), r.status
+    except urllib.error.HTTPError as e:
+        try:
+            body, status = e.read(MAX_BODY), e.code
+        finally:
+            e.close()
+    except (urllib.error.URLError, socket.timeout, OSError):
+        return "unreachable"
+    return hashlib.sha256(str(status).encode() + b"\0" + body).hexdigest()
+
+
+def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dict | None = None, bindings: dict | None = None) -> dict:
     opener = _opener()
     tokens = {r: (env.get(s["token_env"]) if s else None) for r, s in plan["roles"].items()}
     missing = sorted(r for r, s in plan["roles"].items() if s and not tokens[r])
@@ -76,17 +98,28 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0) -> dict:
             if role in missing:
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
+            before = _probe(opener, check.get("state"), timeout)
             status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
+            after = _probe(opener, check.get("state"), timeout)
+            changed = None if before is None else (None if "unreachable" in (before, after) else before != after)
             seen = bool(check["marker"]) and check["marker"].encode() in body
-            roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "bytes": len(body),
+            roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "state_changed": changed, "bytes": len(body),
                            "body_sha256": hashlib.sha256(body).hexdigest(), "seconds": round(seconds, 3),
-                           "verdict": assertions.role_verdict(expect, role, status, seen, check["allow_proof"])}
+                           "verdict": assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed)}
+        verdict = assertions.check_verdict({r: v["verdict"] for r, v in roles.items()})
+        isolated = bool(attestation and attestation.get("ok"))
+        # a defence can only be confirmed in an environment confirmed as isolated
+        if verdict == assertions.CHECK_DEFENDED and not isolated:
+            verdict = assertions.CHECK_UNVERIFIED
         results.append({"id": check["id"], "kind": check["kind"], "method": check["method"], "path": check["path"], "source": check["source"],
-                        "verdict": assertions.check_verdict({r: v["verdict"] for r, v in roles.items()}), "roles": roles})
+                        "verdict": verdict, "roles": roles})
     summary = {}
     for r in results:
         summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
     report = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(plan), "target": plan["target"], "environment": plan["environment"],
+              "attestation": attestation or {"ok": False, "reason": "not checked"},
+              "bindings": {**(bindings or {}), "plan_sha256": digest(plan),
+                           "attestation_sha256": hashlib.sha256(json.dumps(attestation or {}, sort_keys=True).encode()).hexdigest()},
               "finished_at": datetime.now(timezone.utc).isoformat(), "summary": summary, "results": results,
               "note": "Synthetic data in an isolated copy. Response bodies are not stored; only status, size, digest and whether the synthetic marker appeared."}
     report["report_sha256"] = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
@@ -98,6 +131,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("plan")
     ap.add_argument("--approve", help="SHA-256 of the displayed plan")
     ap.add_argument("--out", help="write the evidence JSON here")
+    ap.add_argument("--source", help="application source folder: its Python files are hashed into the evidence")
+    ap.add_argument("--source-prefix", default="", help="path prefix of that folder as the browser sees it (e.g. app/)")
+    ap.add_argument("--seed", help="synthetic data description file, hashed into the evidence")
     args = ap.parse_args(argv)
     try:
         with open(args.plan, encoding="utf-8") as f:
@@ -110,7 +146,12 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.approve != sha:
         ap.error("approval does not match this plan")
-    report = run(plan, dict(os.environ))
+    port = urlsplit(plan["target"]).port or 80
+    attestation = {"egress": attest.egress_blocked(), "application": attest.app_environment(port)}
+    attestation["ok"] = attestation["egress"]["ok"] and attestation["application"]["ok"]
+    bindings = {"source": attest.source_manifest(args.source, args.source_prefix) if args.source else None,
+                "seed_sha256": attest.file_sha256(args.seed)}
+    report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

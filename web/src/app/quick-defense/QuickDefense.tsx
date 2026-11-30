@@ -397,7 +397,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
           隔離環境でのレビュー済み防御テストと、サイト・APIの診断は<Link className="underline" href="/login">ログイン</Link>後に使えます。
         </p>}
       {visible && mode === "local" && <DefenseOverview rows={visible} files={files} signedIn={signedIn} />}
-      {visible && mode === "local" && report?.securityGraph && <SecurityGraphPanel graph={report.securityGraph} />}
+      {visible && mode === "local" && report?.securityGraph && <SecurityGraphPanel graph={report.securityGraph} files={files} />}
       {visible && <section className="space-y-3" aria-label="検証結果">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-semibold">{mode === "demo" ? "模擬データの結果" : "ローカル入力の結果"}</h2>
