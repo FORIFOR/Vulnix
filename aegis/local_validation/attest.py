@@ -15,10 +15,10 @@ import re
 import socket
 from pathlib import Path
 
-PUBLIC_PROBES = (("198.51.100.1", 443), ("1.1.1.1", 53), ("8.8.8.8", 443))
+PUBLIC_PROBES = (("198.51.100.1", 443), ("1.1.1.1", 53), ("8.8.8.8", 443), ("2001:4860:4860::8888", 443))
 EMULATOR_VARS = ("FIRESTORE_EMULATOR_HOST", "FIREBASE_AUTH_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "DATASTORE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST")
 URLISH = re.compile(r"(?:[a-z][a-z0-9+.-]*://)?(?:[^\s:/@]+(?::[^\s/@]*)?@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?")
-LOOPBACK = re.compile(r"^(?:127\.\d+\.\d+\.\d+|localhost|::1)$")
+LOOPBACK = re.compile(r"^(?:127\.\d+\.\d+\.\d+|localhost|::1|0:0:0:0:0:0:0:1)$")
 # names whose value is a database / service address
 ADDRESS_VARS = re.compile(r"(?:DATABASE_URL|DB_HOST|DB_URL|REDIS_URL|MONGO\w*URI|POSTGRES\w*|MYSQL\w*|_HOST|_URL|_URI|_ENDPOINT)$")
 
@@ -26,7 +26,7 @@ ADDRESS_VARS = re.compile(r"(?:DATABASE_URL|DB_HOST|DB_URL|REDIS_URL|MONGO\w*URI
 def egress_blocked(timeout: float = 2.0) -> dict:
     results = {}
     for host, port in PUBLIC_PROBES:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
         try:
             s.connect((host, port))
@@ -64,20 +64,68 @@ def _listener_pid(port: int) -> int | None:
     return None
 
 
+def _host_of(value: str) -> str | None:
+    """The host a variable's value points at: a URL, or host:port. Plain words are not addresses."""
+    from urllib.parse import urlsplit
+    v = value.strip()
+    if "://" in v:
+        try:
+            return urlsplit(v).hostname or None
+        except ValueError:
+            return "unparseable"
+    m = re.fullmatch(r"\[?([A-Za-z0-9_.:-]+?)\]?:(\d{1,5})", v)
+    return m.group(1) if m else None
+
+
+def _related_pids(pid: int) -> list[int]:
+    """The listener, its ancestors (a launcher or proxy may sit in front of the app) and its descendants (workers)."""
+    parents = {}
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            stat_ = Path(f"/proc/{p}/stat").read_text()
+            parents[int(p)] = int(stat_.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    out, cur = [pid], parents.get(pid)
+    while cur and cur > 1 and cur not in out:
+        out.append(cur); cur = parents.get(cur)
+    frontier = [pid]
+    while frontier:
+        nxt = [c for c, par in parents.items() if par in frontier and c not in out]
+        out.extend(nxt); frontier = nxt
+    return out
+
+
+def _environ(pid: int) -> dict[str, str] | None:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    return dict(x.decode(errors="replace").split("=", 1) for x in raw if b"=" in x)
+
+
 def app_environment(port: int) -> dict:
     pid = _listener_pid(port)
     if pid is None:
         return {"ok": False, "reason": "the application process could not be identified (Linux /proc needed)"}
-    try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-    except OSError:
+    env = _environ(pid)
+    if env is None:
         return {"ok": False, "reason": "the application environment could not be read"}
-    env = dict(x.decode(errors="replace").split("=", 1) for x in raw if b"=" in x)
     problems = []
+    # every related process the user can read: a front process must not hide the app's real settings
+    for other in _related_pids(pid)[1:]:
+        e = _environ(other)
+        if e is None:
+            continue
+        for name, v in e.items():
+            if (ADDRESS_VARS.search(name) or name in EMULATOR_VARS) and name not in ("NO_PROXY",):
+                h = _host_of(v)
+                if h and not LOOPBACK.match(h):
+                    problems.append(f"a related process ({other}) has {name} pointing at a non-loopback host")
     for name in EMULATOR_VARS:
         v = env.get(name)
         if v:
-            host = (URLISH.search(v) or [None, v.split(":")[0]])[1] if "://" in v else v.split(":")[0]
+            host = _host_of(v) if (":" in v) else v
             if not LOOPBACK.match(host or ""):
                 problems.append(f"{name} is not a loopback emulator")
     project = env.get("GOOGLE_CLOUD_PROJECT") or env.get("GCP_PROJECT") or ""
@@ -87,8 +135,8 @@ def app_environment(port: int) -> dict:
         problems.append("Firestore is not pointed at the emulator")
     for name, v in env.items():
         if ADDRESS_VARS.search(name) and name not in EMULATOR_VARS and name not in ("NO_PROXY",):
-            m = URLISH.search(v)
-            if m and not LOOPBACK.match(m.group(1)):
+            h = _host_of(v)
+            if h and not LOOPBACK.match(h):
                 problems.append(f"{name} names a non-loopback host")
     cred = env.get("GOOGLE_APPLICATION_CREDENTIALS")
     if cred:
@@ -103,14 +151,29 @@ def app_environment(port: int) -> dict:
             "emulators": {n: env[n] for n in EMULATOR_VARS if n in env}}
 
 
+# what the evidence covers: code, templates, rules and configuration; the same names are left out as when the code is
+# copied into the isolated machine (secrets are never copied), and the browser applies the same rules
+CODE_EXT = (".py", ".html", ".htm", ".jinja", ".jinja2", ".j2", ".json", ".yaml", ".yml", ".toml", ".rules", ".cfg", ".ini")
+EXCLUDED = re.compile(r"^(?:\.env.*|.*\.key|.*\.pem|.*credential.*|.*api-key.*)$", re.I)
+
+
+def included(parts: tuple[str, ...]) -> bool:
+    if any(p == "__pycache__" or p.startswith(".") or p.lower().startswith("data") for p in parts):
+        return False
+    name = parts[-1]
+    return name.lower().endswith(CODE_EXT) and not EXCLUDED.match(name)
+
+
 def source_manifest(root: str, prefix: str = "") -> dict:
     """SHA-256 over the application's Python sources: sorted 'path<TAB>sha256(content)' lines. The browser computes the
     same value over the folder it scanned, so a result is only shown for the code it was measured on."""
     base = Path(root)
     entries = []
-    for p in base.rglob("*.py"):
+    for p in base.rglob("*"):
+        if not p.is_file():
+            continue
         parts = p.relative_to(base).parts
-        if "__pycache__" in parts or any(part.startswith(".") for part in parts):
+        if not included(parts):
             continue
         entries.append((prefix + p.relative_to(base).as_posix(), p))
     # sorted by the path string (code-point order), the same order the browser uses

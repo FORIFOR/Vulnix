@@ -608,8 +608,12 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
                 return 0, ""
             return 0, json.dumps({"plan": plan, "plan_sha256": digest(plan)}, indent=2) + "\n" + json.dumps(source)
 
-        report = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(plan), "summary": {"defended": 1},
-                  "attestation": {"ok": True}, "bindings": {"source": source}, "results": []}
+        # what the VM reports; the host recomputes the verdicts from the observations
+        report = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(plan), "summary": {"defended": 99}, "body": "never kept",
+                  "attestation": {"ok": True, "egress": {"ok": True}, "application": {"ok": True}, "code_loaded": {"ok": True}},
+                  "bindings": {"source": source},
+                  "results": [{"id": "c", "verdict": "defended", "roles": {"subject": {"status": 200, "marker_seen": True},
+                                                                          "anonymous": {"status": 401, "marker_seen": False}}}]}
 
         slow = []
 
@@ -662,6 +666,7 @@ class TestTenantIsolationOverHttp(unittest.TestCase):
                     time.sleep(0.1)
                 self.assertEqual(job["status"], "completed", job)
                 self.assertEqual(job["receipt"]["result"]["summary"], {"defended": 1})
+                self.assertNotIn("body", job["receipt"]["result"])
                 self.assertEqual(len(job["receipt"]["receipt_sha256"]), 64)
                 self.assertTrue(any("--approve " + described["plan_sha256"] in c for c in calls))
                 events = [json.loads(l)["event"] for l in (Path(self.svc.audit.path).read_text().splitlines()) if "runtime_validation" in l]

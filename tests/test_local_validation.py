@@ -173,3 +173,58 @@ class LocalValidationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewRegressions(unittest.TestCase):
+    def test_a_change_whose_database_effect_cannot_be_read_is_not_defended(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), App)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            dead = {"probe": "http://127.0.0.1:9/_probe"}  # nothing listens: the probe fails
+            p = plan(srv.server_address[1], "/store/{id}", method="PATCH", disposable=True, marker=None, allow_proof="status", state=dead, body={})
+            r = run(validate(p), LocalValidationTest.env, attestation=ISOLATED)["results"][0]
+            self.assertEqual(r["roles"]["other_org"]["verdict"], "inconclusive")
+            self.assertEqual(r["verdict"], "unverified")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def control(self):
+        from aegis.local_validation.control import RuntimeValidationControl
+        env = {"org": "default", "id": "e", "title": "t", "vm": "vm", "workdir": "~/vx", "plan": "~/p.json", "source": "~/dn/app",
+               "source_prefix": "app/", "seed": "~/s.json", "tokens": "~/t.env", "prepare": ""}
+        c = RuntimeValidationControl(None, {"e": env}, shell=lambda *a: (0, ""), spawn=lambda *a: None)
+        return c, validate(plan(8000))
+
+    def test_the_host_recomputes_verdicts_and_keeps_only_evidence_fields(self):
+        c, p = self.control()
+        c.described["e"] = {"plan": p}
+        good_att = {"ok": True, "egress": {"ok": True}, "application": {"ok": True}, "code_loaded": {"ok": True}}
+        raw = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(p), "attestation": good_att, "bindings": {"source": {"sha256": "a" * 64, "files": 1}},
+               "results": [{"id": "c1", "verdict": "defended", "body": "secret", "roles": {
+                   "subject": {"status": 200, "marker_seen": True}, "other_org": {"status": 200, "marker_seen": True}, "anonymous": {"status": 401}}}]}
+        out = c._accept(raw, {"environment": "e"})
+        self.assertEqual(out["results"][0]["verdict"], "exploited")  # the VM said "defended"; the observations say otherwise
+        self.assertNotIn("body", json.dumps(out))
+        raw["results"][0]["roles"]["other_org"] = {"status": 404}
+        self.assertEqual(c._accept(raw, {"environment": "e"})["results"][0]["verdict"], "defended")
+        raw["attestation"] = {"ok": True}  # an isolation claim without its parts
+        self.assertEqual(c._accept(raw, {"environment": "e"})["results"][0]["verdict"], "unverified")
+        raw["attestation"] = {**good_att, "code_loaded": {"ok": False}}  # the app was started from other code
+        self.assertEqual(c._accept(raw, {"environment": "e"})["results"][0]["verdict"], "unverified")
+
+    def test_hostile_describe_output_and_unconfirmed_stops(self):
+        c, p = self.control()
+        for out in ("not json", json.dumps({"plan": {"version": 1, "target": "http://10.0.0.1:1"}, "plan_sha256": "x"}) + "\n{}",
+                    json.dumps({"plan": p, "plan_sha256": "x"}) + "\n" + json.dumps({"sha256": "zz", "files": 1, "prefix": "app/"})):
+            c.shell = lambda *a, out=out: (0, out)
+            with self.assertRaises(ValueError):
+                c.describe("e", refresh=True)
+        c.shell = lambda *a: (0, json.dumps({"plan": p, "plan_sha256": "ignored"}) + "\n" + json.dumps({"sha256": "a" * 64, "files": 1, "prefix": "app/"}))
+        self.assertEqual(c.describe("e", refresh=True)["plan_sha256"], digest(p))  # recomputed, not trusted
+        # the stop inside the VM could not be confirmed: remembered until a later check finds nothing left
+        c.shell = lambda *a: (1, "")
+        c._kill({"environment": "e", "run_id": "ab" * 16, "proc": None})
+        self.assertEqual(c.unstopped, {"ab" * 16})
+        c.shell = lambda *a: (0, "")
+        c._confirm_stopped(c.environments["e"])
+        self.assertEqual(c.unstopped, set())

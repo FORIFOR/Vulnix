@@ -211,11 +211,17 @@ export function applyRuntime(graph: SecurityGraph, report: RuntimeReport): { gra
 }
 
 /** Same value as aegis.local_validation.attest.source_manifest: SHA-256 of sorted "path\tsha256(content)" lines over the
- * Python files under `prefix`, skipping __pycache__ and hidden folders. */
+ * code, template, rule and configuration files under `prefix`, with the same exclusions. */
 export async function sourceManifest(files: { path: string; bytes: () => Promise<ArrayBuffer> }[], prefix: string): Promise<{ sha256: string; files: number }> {
   const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-  const picked = files.filter((f) => f.path.startsWith(prefix) && f.path.endsWith(".py")
-    && !f.path.slice(prefix.length).split("/").some((part) => part === "__pycache__" || part.startsWith(".")));
+  // the same rules as aegis.local_validation.attest.included: code, templates, rules, configuration; secrets and data never
+  const CODE = /\.(?:py|html?|jinja2?|j2|json|ya?ml|toml|rules|cfg|ini)$/i, EXCLUDED = /^(?:\.env.*|.*\.key|.*\.pem|.*credential.*|.*api-key.*)$/i;
+  const picked = files.filter((f) => {
+    if (!f.path.startsWith(prefix)) return false;
+    const parts = f.path.slice(prefix.length).split("/");
+    const name = parts[parts.length - 1];
+    return CODE.test(name) && !EXCLUDED.test(name) && !parts.some((p) => p === "__pycache__" || p.startsWith(".") || p.toLowerCase().startsWith("data"));
+  });
   picked.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const lines: string[] = [];
   for (const f of picked) lines.push(`${f.path}\t${hex(await crypto.subtle.digest("SHA-256", await f.bytes()))}`);

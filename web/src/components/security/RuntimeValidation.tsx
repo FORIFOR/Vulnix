@@ -26,7 +26,8 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [local, setLocal] = useState<Record<string, { sha256: string; files: number }>>({});
+  // the digest of exactly this selection (the File list itself is the key, never its size)
+  const [local, setLocal] = useState<{ files: File[]; prefix: string; sha256: string; files_: number } | null>(null);
   const job = view?.job;
   const active = !!job && ["waiting", "running", "cancelling"].includes(job.status);
   const env = view?.environments.find((e) => e.id === job?.environment) ?? view?.environments[0];
@@ -44,14 +45,15 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
   }, [active]);
 
   // the code the environment holds must be the code selected on this screen
+  const prefix = described?.source.prefix;
   useEffect(() => {
-    if (!described) return;
-    const key = `${described.source.prefix}|${files.length}`;
-    if (local[key]) return;
-    void sourceManifest(files.map((f) => ({ path: f.webkitRelativePath || f.name, bytes: () => f.arrayBuffer() })), described.source.prefix)
-      .then((m) => setLocal((prev) => ({ ...prev, [key]: m })));
-  }, [described, files, local]);
-  const mine = described ? local[`${described.source.prefix}|${files.length}`] : undefined;
+    if (prefix === undefined) return;
+    let current = true;
+    void sourceManifest(files.map((f) => ({ path: f.webkitRelativePath || f.name, bytes: () => f.arrayBuffer() })), prefix)
+      .then((m) => { if (current) setLocal({ files, prefix, sha256: m.sha256, files_: m.files }); });
+    return () => { current = false; };
+  }, [prefix, files]);
+  const mine = local && local.files === files && local.prefix === prefix ? { sha256: local.sha256, files: local.files_ } : undefined;
   const same = !!(described && mine && mine.files > 0 && mine.sha256 === described.source.sha256);
 
   const result = job?.status === "completed" ? job.receipt?.result ?? null : null;

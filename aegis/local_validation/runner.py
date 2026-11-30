@@ -83,8 +83,10 @@ def _probe(opener, state: dict | None, timeout: float) -> str | None:
     return hashlib.sha256(str(status).encode() + b"\0" + body).hexdigest()
 
 
-def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dict | None = None, bindings: dict | None = None) -> dict:
+def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dict | None = None, bindings: dict | None = None,
+        stop_file: str | None = None) -> dict:
     opener = _opener()
+    stopped = lambda: bool(stop_file) and os.path.exists(stop_file)
     tokens = {r: (env.get(s["token_env"]) if s else None) for r, s in plan["roles"].items()}
     missing = sorted(r for r, s in plan["roles"].items() if s and not tokens[r])
     results = []
@@ -95,17 +97,22 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
         reads = check["method"] in ("GET", "HEAD")
         order = sorted(check["expect"].items(), key=lambda kv: (kv[1] != "allow") if reads else (kv[1] == "allow"))
         for role, expect in order:
+            if stopped():
+                raise SystemExit("stopped")
             if role in missing:
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
             before = _probe(opener, check.get("state"), timeout)
             status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
             after = _probe(opener, check.get("state"), timeout)
-            changed = None if before is None else (None if "unreachable" in (before, after) else before != after)
+            probe_failed = before is not None and "unreachable" in (before, after)
+            changed = None if before is None or probe_failed else before != after
             seen = bool(check["marker"]) and check["marker"].encode() in body
             roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "state_changed": changed, "bytes": len(body),
                            "body_sha256": hashlib.sha256(body).hexdigest(), "seconds": round(seconds, 3),
-                           "verdict": assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed)}
+                           # a change whose effect on the test database could not be read proves nothing either way
+                           "verdict": (assertions.BASELINE_FAILED if expect == "allow" else assertions.INCONCLUSIVE) if probe_failed and not seen
+                           else assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed)}
         verdict = assertions.check_verdict({r: v["verdict"] for r, v in roles.items()})
         isolated = bool(attestation and attestation.get("ok"))
         # a defence can only be confirmed in an environment confirmed as isolated
@@ -134,6 +141,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--source", help="application source folder: its Python files are hashed into the evidence")
     ap.add_argument("--source-prefix", default="", help="path prefix of that folder as the browser sees it (e.g. app/)")
     ap.add_argument("--seed", help="synthetic data description file, hashed into the evidence")
+    ap.add_argument("--stop-file", help="stop before the next request as soon as this file exists")
+    ap.add_argument("--running-source", help="file holding the source digest the running application was started from")
     args = ap.parse_args(argv)
     try:
         with open(args.plan, encoding="utf-8") as f:
@@ -146,12 +155,26 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.approve != sha:
         ap.error("approval does not match this plan")
-    port = urlsplit(plan["target"]).port or 80
+    target = urlsplit(plan["target"])
+    port = target.port or (443 if target.scheme == "https" else 80)
+    source = attest.source_manifest(args.source, args.source_prefix) if args.source else None
     attestation = {"egress": attest.egress_blocked(), "application": attest.app_environment(port)}
-    attestation["ok"] = attestation["egress"]["ok"] and attestation["application"]["ok"]
-    bindings = {"source": attest.source_manifest(args.source, args.source_prefix) if args.source else None,
-                "seed_sha256": attest.file_sha256(args.seed)}
-    report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings)
+    # the code on disk must be the code the running application was started from
+    loaded = None
+    if args.running_source:
+        try:
+            loaded = open(args.running_source).read().strip()
+        except OSError:
+            loaded = None
+    attestation["code_loaded"] = {"ok": bool(source and loaded == source["sha256"]),
+                                  "reason": None if source and loaded == source["sha256"] else "the running application may have been started from other code"}
+    attestation["ok"] = attestation["egress"]["ok"] and attestation["application"]["ok"] and attestation["code_loaded"]["ok"]
+    bindings = {"source": source, "seed_sha256": attest.file_sha256(args.seed)}
+    try:
+        report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings, stop_file=args.stop_file)
+    except SystemExit:
+        print(json.dumps({"kind": "vulnix.runtime_a2b.v1", "stopped": True}))
+        sys.exit(3)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

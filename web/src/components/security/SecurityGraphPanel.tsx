@@ -29,6 +29,12 @@ export function SecurityGraphPanel({ graph: staticGraph, files = [] }: { graph: 
   const [runtime, setRuntime] = useState<{ graph: SecurityGraph; report: RuntimeReport; unmatched: RuntimeReport["results"] } | null>(null);
   const [runtimeError, setRuntimeError] = useState("");
   const [onlyExploited, setOnlyExploited] = useState(false);
+  // a new scan or another folder: results measured on the previous code are not carried over
+  const [shownFor, setShownFor] = useState<{ graph: SecurityGraph; files: File[] }>({ graph: staticGraph, files });
+  if (shownFor.graph !== staticGraph || shownFor.files !== files) {
+    setShownFor({ graph: staticGraph, files });
+    setRuntime(null);
+  }
   const graph = runtime?.graph ?? staticGraph;
   const [onlyReached, setOnlyReached] = useState(graph.stats.reachable > 0);
   const [onlyOpen, setOnlyOpen] = useState(true);

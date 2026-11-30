@@ -1968,7 +1968,7 @@ def make_handler(svc: AssessmentService, ops: OperatorStore, *, require_read_aut
                     action = body.get("action")
                     if action == "describe" and set(body) == {"action", "environment"} and body["environment"] in runtime.environments:
                         with authority.lease():
-                            runtime.describe(body["environment"], refresh=True)
+                            runtime.describe(body["environment"], refresh=True, actor=actor)
                     elif action == "request" and set(body) == {"action", "environment", "plan_sha256", "source_sha256"}:
                         runtime.request(body["environment"], body["plan_sha256"], body["source_sha256"], actor, authority)
                     elif action == "start" and set(body) == {"action", "id"}:

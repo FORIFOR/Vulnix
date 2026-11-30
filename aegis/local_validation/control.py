@@ -27,6 +27,10 @@ from pathlib import Path
 
 from ..policy import PolicyError
 from ..runtime import RuntimeLimitError
+from . import assertions
+from .plan import PlanError, digest as plan_digest, validate as validate_plan
+
+MAX_OUTPUT = 4 * 1024 * 1024
 
 ACTION_PREFIX = "runtime_validation:"
 APPROVAL_TTL = 600
@@ -58,8 +62,11 @@ def load_environments(path: Path) -> dict[str, dict[str, dict]]:
 
 
 def limactl_shell(vm: str, script: str, timeout: float) -> tuple[int, str]:
-    p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-lc", script], capture_output=True, text=True, timeout=timeout)
-    return p.returncode, p.stdout
+    try:
+        p = subprocess.run(["limactl", "shell", vm, "--", "bash", "-lc", script], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    return p.returncode, p.stdout[:MAX_OUTPUT]
 
 
 def limactl_spawn(vm: str, script: str) -> subprocess.Popen:
@@ -76,29 +83,49 @@ class RuntimeValidationControl:
         self.spawn = spawn or (lambda *a: limactl_spawn(*a))
         self.described: dict[str, dict] = {}
         self.job = None
+        # a run whose stop could not be confirmed inside the VM: nothing new starts until it is confirmed gone
+        self.unstopped: set[str] = set()
 
     # ---- what the environment holds now -------------------------------------------------------------------------
-    def describe(self, env_id: str, refresh: bool = False) -> dict:
+    def describe(self, env_id: str, refresh: bool = False, actor: str | None = None) -> dict:
         env = self.environments[env_id]
         if not refresh and env_id in self.described:
             return self.described[env_id]
+        if actor is not None:
+            svc = self.service
+            with svc._lock:
+                if not self._enabled():
+                    raise ValueError("停止中か、前の検証の回収を確認できません")
+                if self.job is not None and self.job["status"] in ("running", "cancelling"):
+                    raise ValueError("検証の実行中は確認できません")
+                svc._audit_first("runtime_validation.described", actor=actor, environment=env_id)
+            self._confirm_stopped(env)
         script = (f"cd {env['workdir']} && python3 -m aegis.local_validation.runner {env['plan']} && "
                   f"python3 -c 'import json,sys; from aegis.local_validation.attest import source_manifest; "
                   f"print(json.dumps(source_manifest(sys.argv[1], sys.argv[2])))' {env['source']} '{env['source_prefix']}'")
         rc, out = self.shell(env["vm"], script, 120)
         if rc != 0:
             raise ValueError("隔離環境に接続できないか、検証計画が用意されていません")
-        decoder = json.JSONDecoder()
-        shown, end = decoder.raw_decode(out.strip())
-        source = json.loads(out.strip()[end:].strip())
-        d = {"plan": shown["plan"], "plan_sha256": shown["plan_sha256"], "source": source, "checked_at": time.time()}
+        # the VM's output is untrusted data: re-validate the plan and recompute its digest here
+        try:
+            decoder = json.JSONDecoder()
+            shown, end = decoder.raw_decode(out.strip())
+            source = json.loads(out.strip()[end:].strip())
+            plan = validate_plan(shown["plan"])
+            if not (isinstance(source, dict) and re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256", "")))
+                    and isinstance(source.get("files"), int) and source.get("prefix") == env["source_prefix"]):
+                raise ValueError("bad source digest")
+        except (ValueError, KeyError, TypeError, PlanError):
+            raise ValueError("隔離環境から読み取った検証計画またはコードの情報が不正です") from None
+        d = {"plan": plan, "plan_sha256": plan_digest(plan), "source": {"sha256": source["sha256"], "files": source["files"], "prefix": source["prefix"]},
+             "checked_at": time.time()}
         self.described[env_id] = d
         return d
 
     def _enabled(self):
         svc = self.service
         return (svc.gateway.state.value == "running" and svc.a.state not in ("paused", "stopped")
-                and not svc._persist_error and not svc.system_status()["unstopped_workers"])
+                and not svc._persist_error and not svc.system_status()["unstopped_workers"] and not self.unstopped)
 
     def view(self):
         svc = self.service
@@ -113,13 +140,14 @@ class RuntimeValidationControl:
                         or time.monotonic() >= job["deadline"] or job["generation"] != svc._run_generation):
                     public["status"] = "expired"
             envs = [{"id": e["id"], "title": e["title"], "described": self.described.get(e["id"])} for e in self.environments.values()]
-            return {"environments": envs, "job": public, "available": self._enabled(), "assessment": svc.a.id}
+            return {"environments": envs, "job": public, "available": self._enabled(), "assessment": svc.a.id,
+                    "unstopped": sorted(self.unstopped)}
 
     # ---- lifecycle ------------------------------------------------------------------------------------------------
     def request(self, env_id, plan_sha256, source_sha256, actor, authority):
         if env_id not in self.environments or not HEX64.match(str(plan_sha256)) or not HEX64.match(str(source_sha256)):
             raise ValueError("対応する隔離検証環境がありません")
-        now = self.describe(env_id, refresh=True)
+        now = self.describe(env_id, refresh=True, actor=actor)
         if now["plan_sha256"] != plan_sha256 or now["source"]["sha256"] != source_sha256:
             raise ValueError("隔離環境の検証計画または対象コードが、表示した内容と一致しません")
         svc = self.service
@@ -214,6 +242,9 @@ class RuntimeValidationControl:
             raise audit_error
 
     def _kill(self, job):
+        """Stop the run on the host and inside the VM, and confirm it. The VM side: a stop file the runner checks before
+        every request, then every process tagged with this run id is killed and the absence is confirmed. An unconfirmed
+        stop keeps new runs refused (view() shows it) until a later check finds no tagged process."""
         proc = job.get("proc")
         if proc is not None and proc.poll() is None:
             try:
@@ -221,11 +252,73 @@ class RuntimeValidationControl:
             except OSError:
                 pass
         env = self.environments.get(job["environment"])
-        if env:  # the runner inside the VM too (the bracket keeps pkill from matching its own command line)
-            try:
-                self.shell(env["vm"], "pkill -f '[a]egis.local_validation.runner' || true", 30)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        run_id = job.get("run_id")
+        if not env or not run_id:
+            return
+        tag = f"vx-run-{run_id}"
+        # "[v]x-run-…" matches the tag but not this command line itself
+        script = (f"touch /tmp/vx-stop-{run_id}; for i in $(seq 1 20); do pkill -KILL -f '[v]{tag[1:]}'; "
+                  f"pgrep -f '[v]{tag[1:]}' > /dev/null || exit 0; sleep 0.5; done; exit 1")
+        try:
+            rc, _ = self.shell(env["vm"], script, 30)
+        except (OSError, subprocess.SubprocessError):
+            rc = 1
+        if rc != 0:
+            self.unstopped.add(run_id)
+
+    def _confirm_stopped(self, env):
+        """Clear unconfirmed stops once no tagged run process is left in the VM."""
+        if not self.unstopped:
+            return
+        rc, _ = self.shell(env["vm"], "pgrep -f '[v]x-run-' > /dev/null && exit 1 || exit 0", 30)
+        if rc == 0:
+            self.unstopped.clear()
+
+    def _accept(self, raw, job) -> dict:
+        """Keep only the evidence fields, and recompute every verdict here from the observations (the VM is not trusted
+        to judge): role verdicts from status / marker / database change, check verdicts, and "defended" only with a
+        confirmed isolated environment."""
+        env = self.environments[job["environment"]]
+        plan = self.described.get(job["environment"], {}).get("plan")
+        if not isinstance(raw, dict) or raw.get("kind") != "vulnix.runtime_a2b.v1" or not plan:
+            raise ValueError("unexpected report")
+        att = raw.get("attestation") if isinstance(raw.get("attestation"), dict) else {}
+        isolated = (att.get("ok") is True and (att.get("egress") or {}).get("ok") is True and (att.get("application") or {}).get("ok") is True
+                    and (att.get("code_loaded") or {}).get("ok") is True)
+        checks = {c["id"]: c for c in plan["checks"]}
+        results = []
+        for r in raw.get("results") or []:
+            c = checks.get(r.get("id")) if isinstance(r, dict) else None
+            if c is None:
+                continue
+            roles = {}
+            for role, expect in c["expect"].items():
+                o = (r.get("roles") or {}).get(role) or {}
+                status = o.get("status") if isinstance(o.get("status"), int) else None
+                seen, changed = o.get("marker_seen") is True, o.get("state_changed") if o.get("state_changed") in (True, False) else None
+                v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed)
+                if c.get("state") and changed is None and not seen:  # the database effect was not observed
+                    v = assertions.BASELINE_FAILED if expect == "allow" else (assertions.INCONCLUSIVE if v == assertions.DEFENDED else v)
+                roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "state_changed": changed, "verdict": v}
+            verdict = assertions.check_verdict({k: v["verdict"] for k, v in roles.items()})
+            if verdict == assertions.CHECK_DEFENDED and not isolated:
+                verdict = assertions.CHECK_UNVERIFIED
+            results.append({"id": c["id"], "kind": c["kind"], "method": c["method"], "path": c["path"], "verdict": verdict, "roles": roles})
+        b = raw.get("bindings") if isinstance(raw.get("bindings"), dict) else {}
+        src = b.get("source") if isinstance(b.get("source"), dict) else {}
+        summary = {}
+        for r in results:
+            summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
+        return {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": str(raw.get("plan_sha256", ""))[:64], "report_sha256": str(raw.get("report_sha256", ""))[:64],
+                "target": plan["target"], "environment": plan["environment"], "finished_at": str(raw.get("finished_at", ""))[:40],
+                "attestation": {"ok": isolated, "egress": {"ok": (att.get("egress") or {}).get("ok") is True},
+                                "application": {"ok": (att.get("application") or {}).get("ok") is True,
+                                                "problems": [str(x)[:200] for x in ((att.get("application") or {}).get("problems") or [])][:20]},
+                                "code_loaded": {"ok": (att.get("code_loaded") or {}).get("ok") is True}},
+                "bindings": {"source": {"sha256": str(src.get("sha256", ""))[:64], "files": src.get("files") if isinstance(src.get("files"), int) else 0,
+                                        "prefix": env["source_prefix"]},
+                             "seed_sha256": str(b.get("seed_sha256") or "")[:64], "plan_sha256": str(raw.get("plan_sha256", ""))[:64]},
+                "summary": summary, "results": results}
 
     def _execute(self, job, starter, approval):
         svc = self.service
@@ -261,19 +354,28 @@ class RuntimeValidationControl:
             monitor.start()
             with lease():
                 pass
-            tmp = f"/tmp/vx-run-{job['run_id']}.json"
-            script = (f"cd {env['workdir']} && {env['prepare'] or 'true'} > /dev/null 2>&1 && set -a && . {env['tokens']} && set +a && "
+            rid = job["run_id"]
+            tmp, stop = f"/tmp/vx-run-{rid}.json", f"/tmp/vx-stop-{rid}"
+            # every process of this run carries the tag vx-run-<id> in its command line (see _kill)
+            script = (f"[ -e {stop} ] && exit 3; cd {env['workdir']} && {env['prepare'] or 'true'} > /dev/null 2>&1 && [ ! -e {stop} ] && "
+                      f"set -a && . {env['tokens']} && set +a && "
                       f"python3 -m aegis.local_validation.runner {env['plan']} --approve {job['plan_sha256']} --source {env['source']} "
-                      f"--source-prefix '{env['source_prefix']}' --seed {env['seed']} --out {tmp} > /dev/null; cat {tmp}; rm -f {tmp}")
-            proc = self.spawn(env["vm"], script)
-            job["proc"] = proc
+                      f"--source-prefix '{env['source_prefix']}' --seed {env['seed']} --stop-file {stop} "
+                      f"--running-source ~/dyn/running-source --out {tmp} > /dev/null; head -c {MAX_OUTPUT} {tmp}; rm -f {tmp} {stop}")
+            with svc._lock:
+                permit()
+                proc = self.spawn(env["vm"], script)
+                job["proc"] = proc
+            if job["cancel"].is_set():  # cancelled while the process was being started
+                self._kill(job)
             try:
                 out, _ = proc.communicate(timeout=RUN_LIMIT)
             except subprocess.TimeoutExpired:
                 self._kill(job)
                 out = ""
+            out = (out or "")[:MAX_OUTPUT]
             if not job["cancel"].is_set() and out.strip():
-                report = json.loads(out)
+                report = self._accept(json.loads(out), job)
         except (PolicyError, RuntimeLimitError, PermissionError, RuntimeError, ValueError, OSError):
             report = None
         finally:
