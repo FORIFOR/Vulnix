@@ -6,6 +6,7 @@ import { projectHref } from "@/components/ProjectOverview";
 import RuntimeDefense from "./RuntimeDefense";
 import ReviewedDefense from "./ReviewedDefense";
 import DefenseOverview from "./DefenseOverview";
+import { SecurityGraphPanel } from "@/components/security/SecurityGraphPanel";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useSession } from "@/lib/useSession";
 import { catalogSources, osvSources, type CatalogSource } from "@/lib/catalogUpdate";
@@ -17,6 +18,14 @@ import { categories, categoryLabels, checkControls, checkCves, demoEvidence, lab
 
 const button = "rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium dark:border-zinc-700";
 const primary = "rounded-lg bg-zinc-900 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50 dark:bg-white dark:text-zinc-900";
+/** What a selected top folder looks like from its file names (contents are read only by the scan). */
+function folderRole(files: File[]): string {
+  const names = files.map((f) => f.webkitRelativePath || f.name);
+  const front = names.some((n) => /(?:^|\/)next\.config\.[cm]?[jt]s$|\.tsx$|\.jsx$|(?:^|\/)vite\.config\./.test(n));
+  const back = names.some((n) => /\.py$/.test(n)) && names.some((n) => /(?:^|\/)(?:requirements[^/]*\.txt|pyproject\.toml|Pipfile|manage\.py)$/.test(n))
+    || names.some((n) => /(?:^|\/)(?:server|api|backend)\/.*\.[cm]?[jt]s$/.test(n));
+  return front && back ? "フロントエンド＋バックエンド（モノレポ）" : front ? "フロントエンド" : back ? "バックエンド" : "その他";
+}
 type ProjectReport = Awaited<ReturnType<typeof import("@/lib/projectDefense").scanProject>>;
 const maxInput = 2 * 1024 * 1024;
 
@@ -43,6 +52,14 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
   const [refreshErrors, setRefreshErrors] = useState<{ source: string; reason: string }[]>([]);
   const [updateSources, setUpdateSources] = useState<CatalogSource[]>([]);
   const folderInput = useRef<HTMLInputElement>(null);
+  const adding = useRef(false);
+  // a cancelled "フォルダを追加" dialog must not leave add mode on for the next pick
+  useEffect(() => {
+    const input = folderInput.current;
+    const reset = () => { adding.current = false; };
+    input?.addEventListener("cancel", reset);
+    return () => input?.removeEventListener("cancel", reset);
+  }, []);
   const [updating, setUpdating] = useState(false);
   const [display, setDisplay] = useState(100);
   const [feedLabels, setFeedLabels] = useState({
@@ -197,6 +214,11 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
     }
   }
 
+  const folders = useMemo(() => {
+    const by = new Map<string, File[]>();
+    for (const f of files) { const k = f.webkitRelativePath.split("/")[0]; if (!by.has(k)) by.set(k, []); by.get(k)!.push(f); }
+    return [...by.entries()];
+  }, [files]);
   const statusLabel = (status: keyof typeof labels) => mode === "local" && status === "confirmed" ? "設定・コードを確認" : labels[status];
   const visible = useMemo(() => results && sortByAdvisorySeverity(results.filter((row) => selected.has(row.category))),
     [results, selected]);
@@ -228,15 +250,23 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
         {/* the native control is hidden: it is emptied after each pick (so the same folder can be
             picked again) and would then read "not selected"; the status line says what is chosen */}
         <p className="text-sm font-semibold">プロジェクトフォルダを選択</p>
-        <label className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
+        <label onClick={() => { adding.current = false; }} className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
           {files.length ? "別のフォルダを選ぶ" : "フォルダを選ぶ"}
           <input ref={folderInput} type="file" aria-label="プロジェクトフォルダを選択" {...{ webkitdirectory: "" }} multiple disabled={busy} className="sr-only" onChange={(event) => {
             const list = event.target.files;
             // files the scan never reads (images, generated reports) only have their names checked
             const tooMany = (list?.length ?? 0) > 200000;
-            if (results && mode === "local" && files.length)
-              setPrevious({ rows: results, folder: files[0].webkitRelativePath.split("/")[0] || "前回のフォルダ" });
-            setFiles(!tooMany && list ? Array.from(list) : []);
+            if (results && mode === "local" && files.length && !adding.current)
+              setPrevious({ rows: results, folder: [...new Set(files.map((f) => f.webkitRelativePath.split("/")[0]))].join("・") || "前回のフォルダ" });
+            const picked = !tooMany && list ? Array.from(list) : [];
+            // "フォルダを追加": a frontend and a backend in separate folders are diagnosed as one project
+            if (adding.current) {
+              // an added folder with the same name as a selected one replaces it (picking it again after a fix)
+              const top = (f: File) => f.webkitRelativePath.split("/")[0];
+              const replaced = new Set(picked.map(top));
+              if (picked.length) setFiles([...files.filter((f) => !replaced.has(top(f))), ...picked]);
+            } else setFiles(picked);
+            adding.current = false;
             setReport(null);
             setResults(null);
             setProgress(null);
@@ -245,9 +275,14 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
             event.target.value = "";
           }} />
         </label>
-        <p className="text-sm" role="status">{files.length > 0
-          ? <>選択中：<span className="font-semibold">{files[0].webkitRelativePath.split("/")[0] || "フォルダ"}</span>（ファイル {files.length} 件）</>
-          : <span className="text-zinc-500">まだフォルダを選んでいません</span>}</p>
+        {files.length > 0 && <button type="button" disabled={busy} className="ml-2 inline-flex items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+          onClick={() => { adding.current = true; folderInput.current?.click(); }}>
+          フォルダを追加（フロントエンドとバックエンドが別のとき）
+        </button>}
+        <div className="text-sm" role="status">{files.length > 0
+          ? <ul className="space-y-1">{folders.map(([name, list]) => <li key={name}>選択中：<span className="font-semibold"><bdi>{name || "フォルダ"}</bdi></span>（{folderRole(list)}・ファイル {list.length} 件）
+              {folders.length > 1 && <button type="button" disabled={busy} className="ml-2 text-xs underline" onClick={() => { setFiles(files.filter((f) => f.webkitRelativePath.split("/")[0] !== name)); setResults(null); setReport(null); }}>外す</button>}</li>)}</ul>
+          : <span className="text-zinc-500">まだフォルダを選んでいません。モノレポならルートを1つ、別々なら「フォルダを追加」で両方を選びます。ドメインの所有確認は不要で、コードは実行も送信もしません。</span>}</div>
         <p id="sbom-input" className="text-sm font-semibold">SBOM を選択（任意）</p>
         <label className={`inline-flex cursor-pointer items-center rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800 ${busy ? "pointer-events-none opacity-50" : ""}`}>
           {sbom ? "別のSBOMを選ぶ" : "SBOMファイルを選ぶ"}
@@ -362,6 +397,7 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
           隔離環境でのレビュー済み防御テストと、サイト・APIの診断は<Link className="underline" href="/login">ログイン</Link>後に使えます。
         </p>}
       {visible && mode === "local" && <DefenseOverview rows={visible} files={files} signedIn={signedIn} />}
+      {visible && mode === "local" && report?.securityGraph && <SecurityGraphPanel graph={report.securityGraph} />}
       {visible && <section className="space-y-3" aria-label="検証結果">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-semibold">{mode === "demo" ? "模擬データの結果" : "ローカル入力の結果"}</h2>

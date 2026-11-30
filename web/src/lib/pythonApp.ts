@@ -148,12 +148,23 @@ const lineAt = (text: string, index: number) => text.slice(0, index).split("\n")
 
 /** Whether the route (or a project function it calls) proves an ownership / membership check,
  * from what the code does (pyGraph summaries). Undefined when the route is not in the graph. */
+/** One backend route as the cross-layer analysis (security-graph) sees it. */
+export type BackendRoute = {
+  method: string; path: string; file: string; line: number; func: string;
+  /** how authentication was established, or null when none was found */
+  auth: string | null; admin: boolean;
+  /** ids from the request that select a record */
+  idParams: string[];
+  /** true: the handler (or a callee) compares the record owner with the caller and refuses; false: no such check; null: not analysable */
+  ownership: boolean | null; writes: boolean; idorFlagged: boolean;
+};
 export type OwnershipProof = (path: string, line: number) => boolean | undefined;
 /** Whether the route (or project code it calls) verifies a signature: "verified", "opaque" (hands the request to code that could not be resolved), "none". */
 export type VerifyProof = (path: string, line: number) => "verified" | "opaque" | "none" | undefined;
 
-export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verifies?: VerifyProof, authFunctions?: Set<string>): { findings: AppFinding[]; routes: number; unauthenticated: number } {
+export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verifies?: VerifyProof, authFunctions?: Set<string>): { findings: AppFinding[]; routes: number; unauthenticated: number; routeList: BackendRoute[] } {
   const findings: AppFinding[] = [];
+  const routeList: BackendRoute[] = [];
   authBehavior.clear();
   for (const n of authFunctions ?? []) authBehavior.add(n);
   const cleanedFiles = new Map(files.map((f) => [f.path, cleaned(f.text)]));
@@ -222,6 +233,9 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verif
     for (const route of routesOf(file, lines)) {
       routeCount++;
       const full = `${prefixes.get(`${mod}.${route.router}`) ?? ""}${route.route}`;
+      const authBasis = hasAuthDependency(route.decorator) || hasAuthDependency(route.params) ? "依存関係（Depends）"
+        : middlewareAuth(full) ? "ミドルウェア" : routerAuth.get(route.router) === true || protectedRouters.has(`${mod}.${route.router}`) || protectedRouters.has(route.router) ? "ルーター全体の依存関係"
+        : AUTH_CALL.test(route.body) ? "処理内の認証呼び出し" : null;
       const authed = hasAuthDependency(route.decorator) || hasAuthDependency(route.params) || middlewareAuth(full)
         || routerAuth.get(route.router) === true || protectedRouters.has(`${mod}.${route.router}`)
         || protectedRouters.has(route.router) || AUTH_CALL.test(route.body)
@@ -303,6 +317,15 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verif
         }
       }
 
+      {
+        const idParams = [...route.params.matchAll(/(\w+)\s*:\s*(?:str|int|UUID|uuid\.UUID)\b/g)].map((m) => m[1]).filter((n) => ID_NAME.test(n) && !/token|secret/i.test(n));
+        const proven = proves?.(route.path, route.line);
+        routeList.push({ method: route.method, path: full || route.route, file: route.path, line: route.line, func: route.func,
+          auth: authed ? (authBasis ?? "本文の検証") : null, admin: adminOnly, idParams,
+          // without the call graph a textual comparison is not proof of a refusal: leave it undecided
+          ownership: proven === undefined ? null : proven, writes: WRITES.test(route.body),
+          idorFlagged: findings.some((f) => f.rule === "idor" && f.path === route.path && f.line >= route.line && f.line < route.bodyStart + route.body.split("\n").length) });
+      }
       // signed URLs: a write URL under a view-only check
       if (/generate_signed_url\s*\(/.test(route.body) && /method\s*=\s*["']PUT["']/.test(route.body)
           && /\b\w*(?:can_view|view\w*_access|ensure_\w*view\w*)\s*\(/.test(route.body)
@@ -418,5 +441,5 @@ export function analyzePythonApp(files: PyFile[], proves?: OwnershipProof, verif
   }
   unauthRows.sort((a, b) => (a.status === b.status ? 0 : a.status === "action" ? -1 : 1));
   findings.push(...unauthRows.slice(0, 80));
-  return { findings: findings.slice(0, 200), routes: routeCount, unauthenticated: unauthCount };
+  return { findings: findings.slice(0, 200), routes: routeCount, unauthenticated: unauthCount, routeList };
 }

@@ -4,7 +4,9 @@ import { inspectRuntimeFile, type PlannedCheck } from "./runtimePlan";
 import { pythonFlow, type PythonFlowKind } from "./pythonFlow";
 import { dotted, walkExprs } from "./pyAst";
 import { generateFixes } from "./fixPatch";
-import { analyzePythonApp, RULE_SEVERITY } from "./pythonApp";
+import { analyzePythonApp, RULE_SEVERITY, type BackendRoute } from "./pythonApp";
+import { analyzeFrontend } from "./security-graph/frontendAnalyzer";
+import { buildSecurityGraph, type SecurityGraph } from "./security-graph/graph";
 import { buildGraph } from "./pyGraph";
 import { runChecks } from "./pyChecks";
 import { analyzeTaint, type TaintKind } from "./pyTaint";
@@ -564,11 +566,14 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   // never reads (a real project had 16,000 of them under docs/) only need their name classified.
   if (files.length > limits.allEntries) throw new Error("entry-limit");
   const seenPaths = new Set<string>();
+  // one folder: paths are relative to it; several folders (frontend + backend): keep each folder's name
+  const tops = new Set(files.filter(({ path }) => path.includes("/")).map(({ path }) => path.split("/")[0]));
+  const keepTop = tops.size > 1;
   const candidates = files.flatMap(({ file, path }) => {
     if (seenPaths.has(path)) return [];
     seenPaths.add(path);
     const kind = classifyPath(path);
-    return kind ? [{ file, path: path.split("/").slice(1).join("/") || file.name, ...kind }] : [];
+    return kind ? [{ file, path: (keepTop ? path : path.split("/").slice(1).join("/")) || file.name, ...kind }] : [];
   }).sort((a, b) => a.priority - b.priority);
   if (candidates.length > limits.entries) throw new Error("entry-limit");
   const rows: Result[] = [];
@@ -605,12 +610,14 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   let unsupported = 0;
   const coverage = { source: 0, noSourceRules: 0, parseFailed: 0, packageFiles: 0,
     unresolvedDependencies: 0, sbomWithoutPackages: 0, osvAdvisories: 0, nvdAdvisories: 0, pythonFlow: 0,
-    pythonRoutes: 0, pythonUnauthenticated: 0, pythonUnparsed: 0 };
+    pythonRoutes: 0, pythonUnauthenticated: 0, pythonUnparsed: 0, frontendUnparsed: 0 };
   let skippedRules = 0;
   // every Python source, for the checks that need the whole project (routes, auth, ownership)
   const pythonSources: { path: string; text: string }[] = [];
   const rulesFiles: { path: string; text: string }[] = [];
   const templateFiles: { path: string; text: string }[] = [];
+  const frontendSources: { path: string; text: string }[] = [];
+  let backendRoutes: BackendRoute[] = [];
   // per-function flow rows wait for the inter-procedural taint result (which has the guards and constants)
   const pendingFlowRows: { row: Result; kind: PythonFlowKind; path: string; line: number }[] = [];
   let unreadable = 0;
@@ -787,6 +794,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       for (const m of content.matchAll(/(?:require\(\s*|import\(\s*|\bfrom\s+|\bimport\s+)["']((?:@[\w.-]+\/)?[\w.-]+)/g))
         if (!m[1].startsWith(".")) imported.npm.add(m[1].toLowerCase());
       coverage.source++;
+      frontendSources.push({ path, text: content });
       const findings = jsFlow(name, content, path);
       if (findings.length === 10) skippedRules++;
       addRows(...findings);
@@ -982,6 +990,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       location: { path: f.path, line: f.line },
       ...(isTestPath(f.path) ? { testCode: true } : {}),
     })));
+    backendRoutes = app.routeList;
     coverage.pythonRoutes = app.routes;
     coverage.pythonUnauthenticated = app.unauthenticated;
     addRows(...app.findings.map((f) => ({
@@ -995,7 +1004,50 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       ...(isTestPath(f.path) ? { testCode: true } : {}),
     })));
   }
-  return { rows, read, omitted, unsupported, unreadable, skippedRules, skipped: excluded,
+  // cross-layer: which screen calls which API, and what that API checks before it reaches data
+  let securityGraph: SecurityGraph | null = null;
+  if (frontendSources.length || backendRoutes.length) {
+    try {
+      const fe = frontendSources.length ? analyzeFrontend(frontendSources) : null;
+      const rulesFile = rulesFiles.find((r) => /firestore\.rules$/i.test(r.path)) ?? null;
+      securityGraph = buildSecurityGraph(fe, backendRoutes, { firestoreRules: rulesFile });
+      for (const e of fe?.entries ?? []) {
+        if (e.checksCaller || !e.writes) continue;
+        addRows({ ...item("Code", e.kind === "server_action" ? "利用者を確認しない Server Action（データを変更）" : "利用者を確認しない Route Handler（データを変更）", "action",
+          `${e.file} の ${e.line}行目 ${e.kind === "server_action" ? `Server Action ${e.name}` : `${e.method} ${e.path}`} は、呼び出し元の確認（auth()・getServerSession() など）なしにデータを変更します。Server Action と Route Handler は画面にボタンがなくても HTTP で直接呼べます（静的解析。実行時は未検証）。`,
+          "処理の最初で利用者を確認し、対象データの所有者・権限を照合してから変更する。失敗したら処理せずに終了する。"),
+          severity: "HIGH", location: { path: e.file, line: e.line }, ...(isTestPath(e.file) ? { testCode: true } : {}) });
+      }
+      for (const v of fe?.publicEnv ?? [])
+        addRows({ ...item("Code", "秘密値らしき環境変数をブラウザに公開（NEXT_PUBLIC_）", "action",
+          `${v.file} の ${v.line}行目で ${v.name} を参照しています。NEXT_PUBLIC_ で始まる環境変数はビルド時に画面のJavaScriptへ埋め込まれ、誰でも読めます（値は表示していません）。`,
+          "秘密値はサーバー側（Route Handler・Server Action・バックエンド）だけで使い、名前から NEXT_PUBLIC_ を外す。漏れた可能性がある値は再発行する。"),
+          severity: "HIGH", location: { path: v.file, line: v.line } });
+      for (const a of securityGraph.a2b.filter((x) => x.kind === "client_database" && x.status === "action"))
+        addRows({ ...item("Code", "ブラウザから直接読み書きする Firestore が無条件で許可されている", "action", `${a.endpoint}: ${a.reason}`, "Security Rules で request.auth.uid と文書の所有者・組織を照合する条件に変え、エミュレーターで拒否されることを確認する。"),
+          severity: "HIGH", location: (({ file, line }) => ({ path: file, line }))(a.code[0] ?? a.reachedFrom[0]) });
+      // backend routes the frontend reaches: the screen evidence joins the existing finding for the same route (one root cause)
+      for (const a of securityGraph.a2b) {
+        if (a.kind !== "authentication" || !a.reachedFrom.length || a.status !== "action" || !a.code[0]) continue;
+        const at = a.code[0];
+        const existing = rows.find((r) => r.category === "Code" && r.location?.path === at.file && r.location.line === at.line && /認証のない/.test(r.title));
+        const screen = `画面からの呼び出し: ${a.reachedFrom.slice(0, 3).map((s) => `${s.file}:${s.line}`).join("、")}。${a.reason}`;
+        if (existing) {
+          // the backend analysis already reported this route: one root cause, so the same row gets the screen evidence
+          // (re-added through addRows so its limits apply to the new status)
+          if (existing.evidence.includes("画面からの呼び出し")) continue;
+          rows.splice(rows.indexOf(existing), 1);
+          addRows({ ...existing, status: "action", severity: existing.severity ?? "HIGH", evidence: `${existing.evidence} ${screen}` });
+        }
+        else addRows({ ...item("Code", "画面から呼ばれる認証のないAPI", "action", `${a.method} ${a.endpoint}: ${screen}`, "このAPIに管理画面と同じ認証・権限の依存関係を付けるか、画面を権限のあるAPIに切り替える。"),
+          severity: "HIGH", location: { path: at.file, line: at.line } });
+      }
+      if (fe && fe.unparsed.length) coverage.frontendUnparsed = fe.unparsed.length;
+    } catch {
+      addRows({ ...item("Code", "解析の一部を完了できなかった（画面とAPIの関係）", "unknown", "画面とAPIの関係の解析中にエラーが起きたため、この解析による結果は表示されていません。問題が「ない」とは言えません。", "フォルダを分けて診断し直してください。") });
+    }
+  }
+  return { securityGraph, rows, read, omitted, unsupported, unreadable, skippedRules, skipped: excluded,
     pending: candidates.length - processed, incomplete, unretained, scanProgress, catalogIncomplete, runtimePlan: [...runtimePlan.values()],
     languages: [...languages], frameworks: [...frameworks], lockKinds: lockKinds.size, packageCount, coverage };
 }
