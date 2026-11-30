@@ -10,13 +10,22 @@ export type NodeKind = "screen" | "call" | "endpoint" | "authentication" | "auth
 export type SecurityNode = { id: string; kind: NodeKind; label: string; file?: string; line?: number; status?: CheckStatus };
 export type SecurityEdge = { from: string; to: string; relation: "calls" | "handled_by" | "checks" | "reads" | "writes" | "returns"; certainty: Certainty };
 /** Static status of one A2B check. "verified" is reserved for runtime evidence and is never produced here. */
-export type CheckStatus = "action" | "review" | "static_ok" | "unverified" | "not_applicable" | "verified";
+export type CheckStatus = "action" | "review" | "static_ok" | "unverified" | "not_applicable" | "verified" | "exploited";
+/** What an isolated runtime check observed for one A2B item (synthetic data, loopback copy of the app). */
+export type RuntimeObservation = {
+  verdict: "defended" | "exploited" | "review" | "unverified";
+  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; verdict: string }>;
+  checkId: string; planSha256: string; reportSha256: string; environment: string; finishedAt: string;
+  /** the status the static analysis gave before the runtime result was applied */
+  staticStatus: CheckStatus;
+};
 export type A2BKind = "authentication" | "object_ownership" | "function_level" | "client_database";
 export type A2BItem = {
   id: string; endpoint: string; method: string; kind: A2BKind; status: CheckStatus;
   reason: string; code: { file: string; line: number }[]; reachedFrom: { file: string; line: number }[];
   /** a runtime check that would settle it (synthetic data, isolated copy) */
   runtimeCheck: string | null;
+  runtime?: RuntimeObservation;
 };
 export type SecurityGraph = {
   nodes: SecurityNode[]; edges: SecurityEdge[]; a2b: A2BItem[];
@@ -146,4 +155,43 @@ export function buildSecurityGraph(fe: FrontendFacts | null, routes: BackendRout
   const matched = (fe?.calls.length ?? 0) - unmatched.length;
   return { nodes: [...nodes.values()], edges, a2b, unmatchedCalls: unmatched,
     stats: { calls: fe?.calls.length ?? 0, matched, endpoints: routes.length, reachable: reached.size, frontendFiles: fe?.files ?? 0, unparsedFrontend: fe?.unparsed.length ?? 0 } };
+}
+
+/** The runtime evidence file produced by `python3 -m aegis.local_validation.runner` in the isolated machine. */
+export type RuntimeReport = {
+  kind: "vulnix.runtime_a2b.v1"; plan_sha256: string; report_sha256: string; target: string; environment: string; finished_at: string;
+  results: { id: string; kind: string; method: string; path: string; verdict: RuntimeObservation["verdict"];
+    roles: RuntimeObservation["roles"] }[];
+};
+const RUNTIME_KIND: Record<string, A2BKind> = { authentication: "authentication", information_exposure: "authentication", object_ownership: "object_ownership",
+  tenant_isolation: "object_ownership", function_level: "function_level" };
+
+export function parseRuntimeReport(raw: unknown): RuntimeReport {
+  const r = raw as RuntimeReport;
+  if (!r || r.kind !== "vulnix.runtime_a2b.v1" || !Array.isArray(r.results) || typeof r.plan_sha256 !== "string")
+    throw new Error("隔離環境の検証結果（vulnix.runtime_a2b.v1）ではありません。");
+  // only loopback targets are accepted by the runner; a report claiming anything else is not ours to show
+  if (!/^https?:\/\/(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])(?::\d+)?$/.test(r.target)) throw new Error("検証先がループバックではない結果は読み込めません。");
+  if (r.results.length > 500) throw new Error("結果が多すぎます。");
+  return r;
+}
+
+/**
+ * Apply runtime results to the static A2B items. Only a measured result can make an item "防御確認済み" (defended)
+ * or "攻撃成立" (exploited); "unverified" runtime results keep the static status. Results that match no item are returned.
+ */
+export function applyRuntime(graph: SecurityGraph, report: RuntimeReport): { graph: SecurityGraph; unmatched: RuntimeReport["results"] } {
+  const items = graph.a2b.map((a) => ({ ...a }));
+  const unmatched: RuntimeReport["results"] = [];
+  for (const res of report.results) {
+    const kind = RUNTIME_KIND[res.kind];
+    const seg = segments(res.path).join("/");
+    const hit = items.find((a) => a.kind === kind && (a.method === res.method || a.method === "ANY") && segments(a.endpoint).join("/") === seg);
+    if (!hit) { unmatched.push(res); continue; }
+    const staticStatus = hit.runtime?.staticStatus ?? hit.status;
+    hit.runtime = { verdict: res.verdict, roles: res.roles, checkId: res.id, planSha256: report.plan_sha256, reportSha256: report.report_sha256,
+      environment: report.environment, finishedAt: report.finished_at, staticStatus };
+    hit.status = res.verdict === "defended" ? "verified" : res.verdict === "exploited" ? "exploited" : res.verdict === "review" ? "review" : staticStatus;
+  }
+  return { graph: { ...graph, a2b: items }, unmatched };
 }

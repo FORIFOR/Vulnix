@@ -1,0 +1,124 @@
+"""Run an approved runtime-verification plan against a loopback target. Standard library only, so it runs inside
+the isolated machine next to the application. Usage:
+
+    python3 -m aegis.local_validation.runner plan.json                 # shows the plan and its SHA-256
+    python3 -m aegis.local_validation.runner plan.json --approve <sha>  # runs it, prints the evidence JSON
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+from . import assertions
+from .plan import PlanError, digest, validate
+
+MAX_BODY = 2 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # a redirect is an observation, never followed (it could leave loopback)
+        return None
+
+
+def _opener():
+    # no proxies: environment proxy variables must not route test traffic anywhere else
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def _request(opener, target: str, check: dict, token: str | None, timeout: float) -> tuple[int | None, bytes, float]:
+    path = check["path"]
+    for k, v in check["params"].items():
+        path = path.replace("{" + k + "}", v)
+    data = json.dumps(check["body"]).encode() if check["body"] is not None else None
+    req = urllib.request.Request(target + path, data=data, method=check["method"])
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    started = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read(MAX_BODY), time.monotonic() - started
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(MAX_BODY)
+        except Exception:
+            body = b""
+        finally:
+            e.close()
+        return e.code, body, time.monotonic() - started
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError):
+        return None, b"", time.monotonic() - started
+
+
+def run(plan: dict, env: dict[str, str], timeout: float = 15.0) -> dict:
+    opener = _opener()
+    tokens = {r: (env.get(s["token_env"]) if s else None) for r, s in plan["roles"].items()}
+    missing = sorted(r for r, s in plan["roles"].items() if s and not tokens[r])
+    results = []
+    for check in plan["checks"]:
+        roles = {}
+        # reads: the allowed baseline first (it proves the synthetic record is there and reachable);
+        # changes (delete, update): the refused roles first, so the owner's own change cannot hide them
+        reads = check["method"] in ("GET", "HEAD")
+        order = sorted(check["expect"].items(), key=lambda kv: (kv[1] != "allow") if reads else (kv[1] == "allow"))
+        for role, expect in order:
+            if role in missing:
+                roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
+                continue
+            status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
+            seen = bool(check["marker"]) and check["marker"].encode() in body
+            roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "bytes": len(body),
+                           "body_sha256": hashlib.sha256(body).hexdigest(), "seconds": round(seconds, 3),
+                           "verdict": assertions.role_verdict(expect, role, status, seen, check["allow_proof"])}
+        results.append({"id": check["id"], "kind": check["kind"], "method": check["method"], "path": check["path"], "source": check["source"],
+                        "verdict": assertions.check_verdict({r: v["verdict"] for r, v in roles.items()}), "roles": roles})
+    summary = {}
+    for r in results:
+        summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
+    report = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(plan), "target": plan["target"], "environment": plan["environment"],
+              "finished_at": datetime.now(timezone.utc).isoformat(), "summary": summary, "results": results,
+              "note": "Synthetic data in an isolated copy. Response bodies are not stored; only status, size, digest and whether the synthetic marker appeared."}
+    report["report_sha256"] = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("plan")
+    ap.add_argument("--approve", help="SHA-256 of the displayed plan")
+    ap.add_argument("--out", help="write the evidence JSON here")
+    args = ap.parse_args(argv)
+    try:
+        with open(args.plan, encoding="utf-8") as f:
+            plan = validate(json.load(f))
+    except (OSError, json.JSONDecodeError, PlanError) as e:
+        ap.error(f"invalid plan: {e}")
+    sha = digest(plan)
+    if not args.approve:
+        print(json.dumps({"plan": plan, "plan_sha256": sha}, ensure_ascii=False, indent=2))
+        return
+    if args.approve != sha:
+        ap.error("approval does not match this plan")
+    report = run(plan, dict(os.environ))
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+    print(text)
+    if report["summary"].get("exploited"):
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

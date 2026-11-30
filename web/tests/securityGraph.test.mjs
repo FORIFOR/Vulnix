@@ -8,7 +8,7 @@ const tr = (name, map = {}) => {
   return `data:text/javascript;base64,${Buffer.from(ts.transpileModule(s, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText).toString("base64")}`;
 };
 const { analyzeFrontend, nextRoutePath } = await import(tr("security-graph/frontendAnalyzer", { typescript: import.meta.resolve("typescript") }));
-const { buildSecurityGraph, matchCall, segments } = await import(tr("security-graph/graph"));
+const { buildSecurityGraph, matchCall, segments, applyRuntime, parseRuntimeReport } = await import(tr("security-graph/graph"));
 const fe = (files) => analyzeFrontend(Object.entries(files).map(([path, text]) => ({ path, text })));
 const route = (o) => ({ method: "GET", file: "app/r.py", line: 1, func: "f", auth: "依存関係（Depends）", admin: false, idParams: [], ownership: null, writes: false, idorFlagged: false, ...o });
 
@@ -100,4 +100,23 @@ test("review regressions: scoped constants, ternaries, unknown URLs, wrapper nam
   const c = fe({ "c.ts": `const a0 = '/x';\n${chain}\nfetch(a40); fetch('https://user:pw@h.example/api/k?token=abc')` });
   assert.ok(c.calls.every((x) => x.url.length <= 300));
   assert.ok(!c.calls.some((x) => /pw@|token=/.test(x.url)));
+});
+
+test("runtime evidence: only a measured result makes an item defended or exploited; non-loopback reports are refused", () => {
+  const g = buildSecurityGraph(null, [route({ path: "/s/{id}", idParams: ["id"], ownership: true }), route({ path: "/d/stats", auth: null }), route({ path: "/x/{id}", idParams: ["id"], ownership: false })]);
+  const report = { kind: "vulnix.runtime_a2b.v1", plan_sha256: "p", report_sha256: "r", target: "http://127.0.0.1:8000", environment: "vm", finished_at: "2026-11-30T00:00:00Z", results: [
+    { id: "a", kind: "object_ownership", method: "GET", path: "/s/{session_id}", verdict: "defended", roles: {} },
+    { id: "b", kind: "authentication", method: "GET", path: "/d/stats", verdict: "exploited", roles: {} },
+    { id: "c", kind: "object_ownership", method: "GET", path: "/x/{id}", verdict: "unverified", roles: {} },
+    { id: "d", kind: "object_ownership", method: "GET", path: "/nowhere/{id}", verdict: "exploited", roles: {} },
+  ] };
+  const { graph, unmatched } = applyRuntime(g, parseRuntimeReport(report));
+  const st = (k, e) => graph.a2b.find((a) => a.kind === k && a.endpoint === e);
+  assert.equal(st("object_ownership", "/s/{id}").status, "verified");
+  assert.equal(st("authentication", "/d/stats").status, "exploited");
+  assert.equal(st("object_ownership", "/x/{id}").status, "action"); // runtime could not decide: the static result stays
+  assert.equal(st("object_ownership", "/x/{id}").runtime.staticStatus, "action");
+  assert.deepEqual(unmatched.map((u) => u.id), ["d"]);
+  assert.throws(() => parseRuntimeReport({ ...report, target: "http://10.0.0.2:8000" }));
+  assert.throws(() => parseRuntimeReport({ kind: "other" }));
 });
