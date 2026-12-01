@@ -30,6 +30,7 @@ export default function DefenseOverview({ rows, files, signedIn }: { rows: Row[]
   const agentBlocked = agent?.results?.filter((r) => r.verdict === "blocked" && r.blocked_by === "rule").length ?? 0;
   const agentPending = agent?.results?.filter((r) => r.verdict !== "breached" && !(r.verdict === "blocked" && r.blocked_by === "rule")).length ?? 0;
   const cards = [
+    { key: "Code", title: "アプリのコード", sub: "認証・認可（IDOR）・データの流れ・秘密値・署名付きURL", ...area("Code") },
     { key: "ARTEX", title: "攻撃経路になりうる設定", sub: "認証・XML・クラウド権限・CI・公開範囲の設定", ...area("ARTEX") },
     { key: "Claude Code", title: "AIコーディング支援ツールの権限", sub: "秘密情報・操作権限・通信の制限（Claude Code など）",
       action: area("Claude Code").action + agentBreached, confirmed: area("Claude Code").confirmed + agentBlocked,

@@ -2,7 +2,15 @@ import ts from "typescript";
 import { parseAllDocuments } from "yaml";
 import { inspectRuntimeFile, type PlannedCheck } from "./runtimePlan";
 import { pythonFlow, type PythonFlowKind } from "./pythonFlow";
+import { dotted, walkExprs } from "./pyAst";
 import { generateFixes } from "./fixPatch";
+import { analyzePythonApp, RULE_SEVERITY, type BackendRoute } from "./pythonApp";
+import { analyzeFrontend } from "./security-graph/frontendAnalyzer";
+import { buildSecurityGraph, type SecurityGraph } from "./security-graph/graph";
+import { buildGraph } from "./pyGraph";
+import { runChecks } from "./pyChecks";
+import { analyzeTaint, type TaintKind } from "./pyTaint";
+import { runRules } from "./pyRules";
 
 // fix methods checked on the sample apps with real Flask (tests/fixtures/fix_eval, CI web job)
 const SAMPLE_VERIFIED = new Set(["redirect", "path", "sql", "command", "xss"]);
@@ -39,7 +47,12 @@ export function classifyPath(path: string) {
   if (name === "settings.json" && parts.length === 2 && parts[1] === ".claude") return { name, priority: 0 };
   if (parts.slice(1).some((part) => excluded.test(part)) ||
       excluded.test(name) || /(?:secret|credential|private.?key)|(?:\.min\.|\.generated\.)/i.test(name)) return null;
-  if (sbomName.test(name) || artifact.test(name) || /\.(?:ya?ml|tf\.json|tf)$/i.test(name)) return { name, priority: 0 };
+  // reference copies of other code (docs/, vendored snapshots) are not the product's own source
+  if (parts.slice(1).some((part) => /^(?:_zip-source|third_party|vendored)$/i.test(part))) return null;
+  if ((source.test(name) || artifact.test(name)) && parts.slice(1).some((part) => /^(?:docs?|examples?)$/i.test(part))) return null;
+  if (sbomName.test(name) || artifact.test(name) || /\.(?:ya?ml|tf\.json|tf)$/i.test(name) || /^(?:firestore|storage)\.rules$/i.test(name)) return { name, priority: 0 };
+  // server-side templates (Jinja2, Django, Mako): read for escaping that is turned off
+  if (/\.(?:html?|jinja2?|j2|djhtml|mako|tmpl)$/i.test(name) && parts.slice(1).some((part) => /^templates?$/i.test(part))) return { name, priority: 0 };
   if (source.test(name)) return { name, priority: /auth|access|db|sql|xml|render|route|handler|webhook|session|middleware/i.test(name) ? 1 : 2 };
   return null;
 }
@@ -54,6 +67,62 @@ const PYTHON_FLOW: Record<PythonFlowKind, [string, string]> = {
   ssrf: ["外部入力から外部通信先", "通信先は許可したホストの一覧から選び、内部アドレスへの接続を拒否する。"],
   deserialize: ["外部入力からデシリアライズ", "pickle等を使わずJSONなどの安全な形式で読み、yamlはSafeLoaderを使う。"],
   redirect: ["外部入力からリダイレクト先", "リダイレクト先は相対パスか許可したホストに限定する。"],
+};
+
+const TAINT_TITLE: Record<TaintKind, [string, string]> = {
+  ...PYTHON_FLOW,
+  argument: ["外部入力がコマンドの引数に入る（引数インジェクション）", "引数は許可した値だけに限り、利用者の値の前に \"--\" を置いてオプションとして解釈されないようにする。"],
+  xxe: ["外部入力のXMLを外部実体を有効にしたまま解析（XXE）", "defusedxml を使うか、lxml では resolve_entities=False・no_network=True のパーサーで解析する。"],
+  nosql: ["外部入力からNoSQLの検索条件（NoSQLインジェクション）", "検索条件は固定の形で組み立て、利用者の値は文字列などの型を確かめてから値としてだけ渡す（$where や演算子を受け付けない）。"],
+  ldap: ["外部入力からLDAP検索フィルター（LDAPインジェクション）", "ldap.filter.escape_filter_chars などでエスケープしてからフィルターに入れる。"],
+  xpath: ["外部入力からXPath式（XPathインジェクション）", "XPath の変数（パラメーター）として渡し、式の文字列に連結しない。"],
+  trust: ["外部入力をそのままセッションに保存（信頼境界の違反）", "セッションには検証済みの値だけを保存し、利用者が送った値は検証してから使う。"],
+};
+
+function* walkCalls(fn: { def: { body: unknown[] } }) {
+  for (const e of walkExprs(fn.def.body as never)) if (e.k === "Call") yield e;
+}
+const TAINT_SEVERITY: Record<TaintKind, "HIGH" | "MEDIUM" | "LOW"> = {
+  sql: "HIGH", command: "HIGH", code: "HIGH", template: "HIGH", deserialize: "HIGH", path: "HIGH", xxe: "HIGH", nosql: "HIGH", ldap: "MEDIUM", xpath: "MEDIUM",
+  ssrf: "MEDIUM", xss: "MEDIUM", redirect: "MEDIUM", argument: "MEDIUM", trust: "LOW",
+};
+const RULE_SEVERITY_PY: Record<string, "HIGH" | "MEDIUM" | "LOW"> = {
+  hardcoded_secret: "HIGH", debug: "MEDIUM", jwt: "HIGH", tls_verify: "MEDIUM", mass_assignment: "HIGH", client_authz: "HIGH", plaintext_password: "HIGH",
+  weak_hash: "MEDIUM", weak_random: "MEDIUM", weak_crypto: "MEDIUM", insecure_cookie: "MEDIUM", csrf: "MEDIUM", cors: "HIGH", upload: "HIGH", template_safe: "MEDIUM",
+  error_detail: "LOW", sensitive_log: "MEDIUM", headers: "LOW", business_logic: "HIGH", csv_injection: "LOW", rate_limit: "MEDIUM", user_enum: "LOW", plaintext_storage: "MEDIUM", csrf_get: "MEDIUM",
+};
+const CHECK_SEVERITY: Record<string, "HIGH" | "MEDIUM" | "LOW"> = {
+  tuple_truthiness: "HIGH", html_via_helper: "MEDIUM", check_then_act: "LOW", write_before_check: "HIGH", field_mismatch: "LOW",
+  cross_tenant_target: "HIGH", stored_path_signed_url: "MEDIUM", verify_bypass: "HIGH", oauth_state: "MEDIUM", oauth_token_in_query: "MEDIUM",
+  firestore_rules: "LOW", google_api_key: "LOW",
+};
+const CHECK_RISK: Record<string, string> = {
+  tuple_truthiness: "上限・権限の判定が働かず、制限を超えた利用や操作が通ります。",
+  html_via_helper: "利用者のブラウザで任意のスクリプトが動き、ログイン情報の窃取などに使われます。",
+  check_then_act: "同時に要求すると、1回限りのはずの処理が2回実行されます。",
+  write_before_check: "拒否されるべき要求でも、プラン・権限の変更が残ります。",
+  field_mismatch: "削除・失効などの処理が対象を見つけられず、データが残ります。",
+  cross_tenant_target: "他の組織の連携（ボット）を使って送信できる可能性があります。",
+  stored_path_signed_url: "他人のファイルの署名付きURLを取得できる可能性があります。",
+  verify_bypass: "偽の通知で、課金状態・会員資格などが書き換えられる可能性があります。",
+  oauth_state: "ログインの乗っ取り（ログインCSRF）に使われる可能性があります。",
+  oauth_token_in_query: "トークンが履歴・ログから漏れ、アカウントに不正アクセスされる可能性があります。",
+  firestore_rules: "サーバー側で制限したデータを、クライアントから直接読まれる可能性があります。",
+  google_api_key: "制限のないキーは、他人に利用され課金や情報取得に使われる可能性があります。",
+};
+const APP_RISK: Record<string, string> = {
+  unauth_route: "誰でも呼べる場合、データの削除・移動や内部情報の取得に使われます。",
+  webhook_unverified: "偽の通知で、課金状態・会員資格・データが書き換えられる可能性があります。",
+  unused_auth: "守るつもりだった処理が無防備のまま公開されている可能性があります。",
+  idor: "ログインした別の利用者が、IDを変えるだけで他人のデータを読み書きできる可能性があります。",
+  signed_url_write: "閲覧だけを許した相手に、ファイルの上書きや差し替えを許してしまいます。",
+  signed_url_long: "URLが漏れた場合、権限を取り消しても長期間読み取られます。",
+  prefix_allowlist: "許可していないドメインへ利用者を誘導したり、トークンを送らせたりできる可能性があります。",
+  default_secret: "設定漏れのとき、公開されているソースの値で署名・認証を偽造できます。",
+  fail_open_secret: "設定漏れのとき、検証なしで要求を受け付けます。",
+  plain_compare: "応答時間の差から秘密値を推測される可能性があります（影響は環境次第）。",
+  cors_dev_origin: "利用者の端末で動く別のアプリやサイトから、認証付きでAPIを呼ばれる可能性があります。",
+  token_not_revoked: "ログアウトや無効化の後も、古いトークンで操作できる期間が残ります。",
 };
 
 function item(category: Result["category"], title: string, status: Result["status"], evidence: string, fix: string): Result {
@@ -141,7 +210,7 @@ function jsFlow(name: string, input: string, path: string): Result[] {
           const fromRequest = trace(expr.right, bindings);
           const asText = expr.left.name.text === "textContent";
           if (asText && !fromRequest) continue;
-          results.push({ ...item("Claude Code", "外部入力とHTML出力", fromRequest ? (asText ? "confirmed" : "action") : "unknown",
+          results.push({ ...item("Code", "外部入力とHTML出力", fromRequest ? (asText ? "confirmed" : "action") : "unknown",
             `ソースの${line(expr)}行目。 ${asText ? "要求データをテキストとして書き込む経路です。" :
               fromRequest ? "要求データからHTML書き込みへの直接経路を確認しました。" : "HTML書き込みの入力元を確定できません。"}`,
             "文字列はテキストとして描画し、HTMLが必要な場合はサニタイザーを通す。"), location: { path, line: line(expr) } });
@@ -272,7 +341,7 @@ function deploymentChecks(name: string, body: string, input: unknown, path: stri
     const marker = body.split(/\r?\n/).findIndex((line) =>
       /-----BEGIN (?:OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----/.test(line));
     if (marker >= 0) {
-      results.push({ ...item("Claude Code", "ソース内の秘密鍵形式", "unknown",
+      results.push({ ...item("Code", "ソース内の秘密鍵形式", "unknown",
         "秘密鍵形式の開始マーカーがあります。テスト用・文書用の例か、実用の鍵かを確認してください。",
         "実用の鍵ならリポジトリから除き、失効・再発行して秘密管理サービスで保管する。"),
         location: { path, line: marker + 1 } });
@@ -479,7 +548,7 @@ function redactedGitleaks(input: unknown, paths: Set<string>): Result[] {
       typeof entry.RuleID !== "string" || !/^[a-z0-9-]{1,80}$/.test(entry.RuleID)) return [];
     const path = entry.File.replace(/^\.\//, "");
     if (!paths.has(path)) return [];
-    return [{ ...item("Claude Code", "Gitleaksの資格情報候補", "unknown",
+    return [{ ...item("Code", "Gitleaksの資格情報候補", "unknown",
       "利用者が用意したローカルツールの報告です。値を表示せず、テスト用と実用の資格情報を区別してください。",
       "実用の資格情報なら値を共有せず失効し、秘密管理サービスに移す。"),
       location: { path, line: Number(line) } }];
@@ -497,11 +566,14 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   // never reads (a real project had 16,000 of them under docs/) only need their name classified.
   if (files.length > limits.allEntries) throw new Error("entry-limit");
   const seenPaths = new Set<string>();
+  // one folder: paths are relative to it; several folders (frontend + backend): keep each folder's name
+  const tops = new Set(files.filter(({ path }) => path.includes("/")).map(({ path }) => path.split("/")[0]));
+  const keepTop = tops.size > 1;
   const candidates = files.flatMap(({ file, path }) => {
     if (seenPaths.has(path)) return [];
     seenPaths.add(path);
     const kind = classifyPath(path);
-    return kind ? [{ file, path: path.split("/").slice(1).join("/") || file.name, ...kind }] : [];
+    return kind ? [{ file, path: (keepTop ? path : path.split("/").slice(1).join("/")) || file.name, ...kind }] : [];
   }).sort((a, b) => a.priority - b.priority);
   if (candidates.length > limits.entries) throw new Error("entry-limit");
   const rows: Result[] = [];
@@ -537,8 +609,17 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   let packageCount = 0;
   let unsupported = 0;
   const coverage = { source: 0, noSourceRules: 0, parseFailed: 0, packageFiles: 0,
-    unresolvedDependencies: 0, sbomWithoutPackages: 0, osvAdvisories: 0, nvdAdvisories: 0, pythonFlow: 0 };
+    unresolvedDependencies: 0, sbomWithoutPackages: 0, osvAdvisories: 0, nvdAdvisories: 0, pythonFlow: 0,
+    pythonRoutes: 0, pythonUnauthenticated: 0, pythonUnparsed: 0, frontendUnparsed: 0 };
   let skippedRules = 0;
+  // every Python source, for the checks that need the whole project (routes, auth, ownership)
+  const pythonSources: { path: string; text: string }[] = [];
+  const rulesFiles: { path: string; text: string }[] = [];
+  const templateFiles: { path: string; text: string }[] = [];
+  const frontendSources: { path: string; text: string }[] = [];
+  let backendRoutes: BackendRoute[] = [];
+  // per-function flow rows wait for the inter-procedural taint result (which has the guards and constants)
+  const pendingFlowRows: { row: Result; kind: PythonFlowKind; path: string; line: number }[] = [];
   let unreadable = 0;
   let read = 0;
   let batchBytes = 0;
@@ -578,6 +659,8 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       if (incomplete.length < 100) incomplete.push({ path, reason: "読取失敗" });
       continue;
     }
+    if (/\.rules$/i.test(name)) { rulesFiles.push({ path, text: content }); continue; }
+    if (/\.(?:html?|jinja2?|j2|djhtml|mako|tmpl)$/i.test(name)) { templateFiles.push({ path, text: content }); continue; }
     const notParsed = (reason: string) => {
       unsupported++;
       if (incomplete.length < 100) incomplete.push({ path, reason });
@@ -655,11 +738,12 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
         imported.PyPI.add((m[1] ?? m[2]).toLowerCase());
       coverage.source++;
       coverage.pythonFlow++;
+      pythonSources.push({ path, text: content });
       const flows = pythonFlow(content);
       if (flows.length === 20) skippedRules++;
       // minimal fix candidates (a diff to review; the project itself is never written)
       const fixes = flows.length ? generateFixes(path, content) : [];
-      addRows(...flows.map((flow) => ({
+      const flowRows = flows.map((flow) => ({
         ...(() => {
           const fix = fixes.find((f) => f.ok && f.finding.line === flow.line && f.finding.kind === flow.kind);
           if (!fix || !fix.ok) return {};
@@ -668,13 +752,14 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
             diff: fix.diff, patched: fix.patched, changedLines: fix.changedLines,
             sampleVerified: SAMPLE_VERIFIED.has(flow.kind), projectRecheck: (again ? "still_found" : "cleared") as "still_found" | "cleared" } };
         })(),
-        ...item("Claude Code", PYTHON_FLOW[flow.kind][0], flow.via ? "unknown" : "action",
+        ...item("Code", PYTHON_FLOW[flow.kind][0], flow.via ? "unknown" : "action",
           flow.via
             ? `ソースの${flow.line}行目。関数 ${flow.func} の中で、要求データがプロジェクト内の関数 ${flow.via}() を経由して ${flow.sink} に渡ります。${flow.via}() の中での検証（許可リスト・パスの確認など）は追っていないため、判定は未確認です。`
             : `ソースの${flow.line}行目。関数 ${flow.func} の中で、要求データが ${flow.sink} に渡る経路を静的に確認しました（同じ関数内の追跡。実行時の到達性・入力検証は未確認）。`,
           PYTHON_FLOW[flow.kind][1]),
         location: { path, line: flow.line },
-      })));
+      }));
+      pendingFlowRows.push(...flowRows.map((row, i) => ({ row, kind: flows[i].kind, path, line: flows[i].line })));
     } else if (priority > 0 && !/^[cm]?[jt]sx?$/i.test(ext)) {
       coverage.noSourceRules++;
       notParsed("この言語にはデータフロー検査がない（共通検査のみ）");
@@ -709,6 +794,7 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
       for (const m of content.matchAll(/(?:require\(\s*|import\(\s*|\bfrom\s+|\bimport\s+)["']((?:@[\w.-]+\/)?[\w.-]+)/g))
         if (!m[1].startsWith(".")) imported.npm.add(m[1].toLowerCase());
       coverage.source++;
+      frontendSources.push({ path, text: content });
       const findings = jsFlow(name, content, path);
       if (findings.length === 10) skippedRules++;
       addRows(...findings);
@@ -788,7 +874,180 @@ export async function scanProject(files: ProjectFile[], feed: unknown, onProgres
   for (const { path } of candidates.slice(processed, processed + 100 - incomplete.length)) {
     incomplete.push({ path, reason: "時間上限で未処理" });
   }
-  return { rows, read, omitted, unsupported, unreadable, skippedRules, skipped: excluded,
+  if (pythonSources.length) {
+    // layers 2-3: call graph, function summaries, and the checks that need them
+    const graph = buildGraph(pythonSources);
+    const byLine = new Map<string, boolean>();
+    for (const fn of graph.fns.values()) {
+      const own = graph.summaries.get(fn.id)!;
+      const proves = own.checksAnyOwner || [...walkCalls(fn)].some((c) => {
+        const callee = graph.resolve(fn, fn.path, c);
+        return !!callee && graph.summaries.get(callee.id)!.checksAnyOwner;
+      });
+      byLine.set(`${fn.path}:${fn.def.line}`, proves);
+    }
+    coverage.pythonUnparsed = graph.unparsed;
+    if (graph.unparsedAt.length) {
+      const where = graph.unparsedAt.slice(0, 8).map((u) => `${u.path}:${u.line}`).join("、");
+      addRows({ ...item("Code", "解析できなかったコード（未確認）", "unknown",
+        `${graph.unparsed}か所の文を解析できませんでした（${where}${graph.unparsedAt.length > 8 ? " ほか" : ""}）。この部分は認証・所有者確認・データの流れを判定しておらず、問題が「ない」とは言えません。`,
+        "構文が正しいか（python -m py_compile で確認）を確かめてください。正しい構文なら Vulnix の解析の不足です。該当箇所は目視で確認してください。"),
+        location: graph.unparsedAt[0] });
+    }
+    // signature verification in the route or in project functions it calls (3 levels); "opaque" when the
+    // request is handed to something the call graph cannot resolve
+    const VERIFY = /(?:^|\.)(?:verify\w*|\w*_verify\w*|check_signature|validate_signature|compare_digest|decode_jws\w*|jwt\.decode|decode)$/i;
+    const verifyMemo = new Map<string, "verified" | "opaque" | "none">();
+    const verifyOf = (fn: (typeof graph.fns extends Map<string, infer F> ? F : never), depth: number, seen: Set<string>): "verified" | "opaque" | "none" => {
+      const key = `${fn.id}#${depth}`;
+      const memo = verifyMemo.get(key);
+      if (memo) return memo;
+      if (seen.has(fn.id)) return "none";
+      seen.add(fn.id);
+      const result = verifyScan(fn, depth, seen);
+      verifyMemo.set(key, result);
+      return result;
+    };
+    const verifyScan = (fn: (typeof graph.fns extends Map<string, infer F> ? F : never), depth: number, seen: Set<string>): "verified" | "opaque" | "none" => {
+      let opaque = false;
+      for (const c of walkCalls(fn)) {
+        const name = dotted(c.func) ?? "";
+        if (VERIFY.test(name)) return "verified";
+        const callee = graph.resolve(fn, fn.path, c);
+        if (callee) { if (depth > 0) { const r = verifyOf(callee, depth - 1, seen); if (r === "verified") return r; if (r === "opaque") opaque = true; } }
+        else if (c.func.k === "Attr" && [...c.args, ...c.kw.map((k) => k.value)].some((a) => [...walkExprs(a)].some((x) => x.k === "Name" && fn.params.some((p) => p.name === x.id)))
+          && !/^(?:logger|logging|log|json|re|os|time|datetime|str|dict|list)\b/.test(name)) opaque = true;
+      }
+      return opaque ? "opaque" : "none";
+    };
+    const verifyByLine = new Map<string, "verified" | "opaque" | "none">();
+    for (const fn of graph.fns.values()) verifyByLine.set(`${fn.path}:${fn.def.line}`, verifyOf(fn, 3, new Set()));
+    // dependencies that authenticate by what they do: check a header / cookie / token / session, refuse with 401/403
+    const authFunctions = new Set<string>();
+    for (const fn of graph.fns.values()) {
+      const body = fn.def.body;
+      const refuses = [...walkExprs(body)].some((e) => e.k === "Call" && /(?:^|\.)(?:HTTPException|abort|PermissionDenied|NotAuthenticated|AuthenticationFailed|Forbidden|Unauthorized)$/.test(dotted(e.func) ?? "")
+        && (!/HTTPException|abort/.test(dotted(e.func) ?? "") || [...e.args, ...e.kw.map((k) => k.value)].some((a) => /^(?:401|403)$/.test(String(a.k === "Const" ? a.value : "")) || /HTTP_40[13]|UNAUTHORIZED|FORBIDDEN/.test(dotted(a) ?? ""))));
+      const credential = [...walkExprs(body)].some((e) => (e.k === "Attr" && /^(?:headers|cookies|session|authorization|credentials|token|api_key|user)$/i.test(e.attr))
+        || (e.k === "Const" && typeof e.value === "string" && /^(?:authorization|x-[\w-]*(?:token|key|auth)[\w-]*|cookie|bearer)$/i.test(e.value)));
+      if (refuses && credential) authFunctions.add(fn.name);
+    }
+    const app = analyzePythonApp(pythonSources, (path, line) => byLine.get(`${path}:${line}`), (path, line) => verifyByLine.get(`${path}:${line}`), authFunctions);
+    // inter-procedural taint decides; a per-function flow row is kept where the taint analysis agrees
+    // (same file, kind, nearby line) or could not read the file
+    // an analysis layer that fails on one hostile file must not stop the scan: it is reported as 未確認
+    const guarded = <T,>(label: string, fallback: T, run: () => T): T => {
+      try { return run(); } catch {
+        addRows({ ...item("Code", `解析の一部を完了できなかった（${label}）`, "unknown", `${label}の解析中にエラーが起きたため、この解析による指摘は表示されていません。問題が「ない」とは言えません。`, "フォルダを分けて診断し直すか、該当の解析が対象とするコードを目視で確認してください。") });
+        return fallback;
+      }
+    };
+    const taintRun = guarded("関数・ファイルをまたぐデータの流れ", { findings: [], converged: true }, () => analyzeTaint(graph));
+    const taint = taintRun.findings;
+    if (!taintRun.converged) addRows({ ...item("Code", "データの流れの解析が上限に達した（一部未確認）", "unknown", "関数の呼び出しが深く、関数をまたぐ解析が規定の回数で収束しませんでした。深い呼び出しの先にある問題は表示されていない可能性があります。", "呼び出しの深い処理を目視で確認してください。") });
+    const unparsedFiles = graph.unparsedFiles;
+    for (const p of pendingFlowRows)
+      if (unparsedFiles.has(p.path) || taint.some((f) => f.path === p.path && f.kind === p.kind && Math.abs(f.line - p.line) <= 2)) addRows(p.row);
+    const flowSeen = new Set(rows.filter((r) => r.category === "Code" && r.location).map((r) => `${r.location!.path}:${r.location!.line}:${r.title}`));
+    for (const f of taint) {
+      const [title, fix] = TAINT_TITLE[f.kind];
+      if (flowSeen.has(`${f.path}:${f.line}:${title}`)) continue;
+      flowSeen.add(`${f.path}:${f.line}:${title}`);
+      addRows({ ...item("Code", title, f.kind === "argument" ? "unknown" : "action",
+        f.entry
+          ? `ソースの${f.line}行目（関数 ${f.func}）の ${f.sink} に、要求データが届きます。データは ${f.entry.path}:${f.entry.line} の ${f.entry.func}() で受け取られ、${f.via.join("() → ")}() を経由します。関数・ファイルをまたいだ経路を静的に確認しました（実行時の到達性は未確認）。`
+          : f.via.length
+          ? `ソースの${f.line}行目。関数 ${f.func} の中で、要求データが ${f.via.join("() → ")}() を経由して ${f.sink} に渡る経路を、関数・ファイルをまたいで静的に確認しました（実行時の到達性は未確認）。`
+          : `ソースの${f.line}行目。関数 ${f.func} の中で、要求データが ${f.sink} に渡る経路を静的に確認しました（実行時の到達性は未確認）。`,
+        fix), severity: TAINT_SEVERITY[f.kind], location: { path: f.path, line: f.line }, ...(isTestPath(f.path) ? { testCode: true } : {}) });
+    }
+    for (const f of guarded("設定・暗号・要求処理の規則", [] as ReturnType<typeof runRules>, () => runRules(graph, pythonSources))) addRows({ ...item("Code", f.title, f.status, f.evidence, f.fix), severity: RULE_SEVERITY_PY[f.rule],
+      ...(f.fixCode ? { fixCode: f.fixCode } : {}), location: { path: f.path, line: f.line }, ...(isTestPath(f.path) ? { testCode: true } : {}) });
+    // templates: escaping turned off for a variable ({{ x|safe }}, autoescape off, Mako's | n)
+    for (const t of templateFiles) {
+      const lines = t.text.split("\n");
+      let off = false;
+      lines.forEach((line, i) => {
+        if (/\{%-?\s*autoescape\s+(?:false|off)\s*-?%\}/i.test(line)) off = true;
+        if (/\{%-?\s*endautoescape/i.test(line)) off = false;
+        if (line.length > 4000) return;
+        // identifiers only (a quoted literal is never captured, so a value is never shown)
+        const m = /\{\{-?[ \t]{0,10}([A-Za-z_][\w.]{0,80})[^}]{0,200}?\|[ \t]{0,10}safe\b|\$\{[ \t]{0,10}([A-Za-z_][\w.]{0,80})[ \t]{0,10}\|[ \t]{0,10}n\b|\{\{\{[ \t]{0,10}([A-Za-z_][\w.]{0,80})/.exec(line) ?? (off && /\{\{[ \t]{0,10}([A-Za-z_][\w.]{0,80})/.exec(line));
+        if (!m) return;
+        const v = m[1] ?? m[2] ?? m[3];
+        addRows({ ...item("Code", "テンプレートでエスケープを無効化して変数を出力（XSS）", "unknown",
+          `${t.path} の ${i + 1}行目で、変数 ${v} を自動エスケープなし（|safe・autoescape off など）で出力しています。値に利用者が入力した内容（投稿・プロフィール・URLのパラメーター）が含まれると、スクリプトが実行されます（テンプレートの静的解析。値の出どころは未確認）。`,
+          "|safe・autoescape off を外す。HTML を許可する必要があるなら、保存前に bleach などで許可したタグだけに絞る。"), location: { path: t.path, line: i + 1 } });
+      });
+    }
+    const deep = guarded("認可・状態遷移の検査", [] as ReturnType<typeof runChecks>, () => runChecks(graph, [...pythonSources, ...rulesFiles]));
+    addRows(...deep.map((f) => ({
+      ...item("Code", f.title, f.status, f.evidence, f.fix),
+      ...(f.fixCode ? { fixCode: f.fixCode } : {}),
+      ...(f.status === "action" ? { severity: CHECK_SEVERITY[f.rule] } : {}),
+      risk: CHECK_RISK[f.rule],
+      retest: "修正したフォルダを「修正後のフォルダを選ぶ」で選び直すと、同じ解析をもう一度行い、元の原因（データの流れ・確認の有無）が解消したかを判定します。実際に悪用できるかは、承認を得た検証環境での確認が必要です。",
+      location: { path: f.path, line: f.line },
+      ...(isTestPath(f.path) ? { testCode: true } : {}),
+    })));
+    backendRoutes = app.routeList;
+    coverage.pythonRoutes = app.routes;
+    coverage.pythonUnauthenticated = app.unauthenticated;
+    addRows(...app.findings.map((f) => ({
+      ...item("Code", f.title, f.status, f.evidence, f.fix),
+      ...(f.fixCode ? { fixCode: f.fixCode } : {}),
+      // only for findings that need action: an unconfirmed public route is not rated
+      ...(f.status === "action" ? { severity: RULE_SEVERITY[f.rule] } : {}),
+      risk: APP_RISK[f.rule],
+      retest: "修正したフォルダを「修正後のフォルダを選ぶ」で選び直すと、同じ規則でもう一度判定します。実際に悪用できるかは、承認を得た検証環境での確認が必要です。",
+      location: { path: f.path, line: f.line },
+      ...(isTestPath(f.path) ? { testCode: true } : {}),
+    })));
+  }
+  // cross-layer: which screen calls which API, and what that API checks before it reaches data
+  let securityGraph: SecurityGraph | null = null;
+  if (frontendSources.length || backendRoutes.length) {
+    try {
+      const fe = frontendSources.length ? analyzeFrontend(frontendSources) : null;
+      const rulesFile = rulesFiles.find((r) => /firestore\.rules$/i.test(r.path)) ?? null;
+      securityGraph = buildSecurityGraph(fe, backendRoutes, { firestoreRules: rulesFile });
+      for (const e of fe?.entries ?? []) {
+        if (e.checksCaller || !e.writes) continue;
+        addRows({ ...item("Code", e.kind === "server_action" ? "利用者を確認しない Server Action（データを変更）" : "利用者を確認しない Route Handler（データを変更）", "action",
+          `${e.file} の ${e.line}行目 ${e.kind === "server_action" ? `Server Action ${e.name}` : `${e.method} ${e.path}`} は、呼び出し元の確認（auth()・getServerSession() など）なしにデータを変更します。Server Action と Route Handler は画面にボタンがなくても HTTP で直接呼べます（静的解析。実行時は未検証）。`,
+          "処理の最初で利用者を確認し、対象データの所有者・権限を照合してから変更する。失敗したら処理せずに終了する。"),
+          severity: "HIGH", location: { path: e.file, line: e.line }, ...(isTestPath(e.file) ? { testCode: true } : {}) });
+      }
+      for (const v of fe?.publicEnv ?? [])
+        addRows({ ...item("Code", "秘密値らしき環境変数をブラウザに公開（NEXT_PUBLIC_）", "action",
+          `${v.file} の ${v.line}行目で ${v.name} を参照しています。NEXT_PUBLIC_ で始まる環境変数はビルド時に画面のJavaScriptへ埋め込まれ、誰でも読めます（値は表示していません）。`,
+          "秘密値はサーバー側（Route Handler・Server Action・バックエンド）だけで使い、名前から NEXT_PUBLIC_ を外す。漏れた可能性がある値は再発行する。"),
+          severity: "HIGH", location: { path: v.file, line: v.line } });
+      for (const a of securityGraph.a2b.filter((x) => x.kind === "client_database" && x.status === "action"))
+        addRows({ ...item("Code", "ブラウザから直接読み書きする Firestore が無条件で許可されている", "action", `${a.endpoint}: ${a.reason}`, "Security Rules で request.auth.uid と文書の所有者・組織を照合する条件に変え、エミュレーターで拒否されることを確認する。"),
+          severity: "HIGH", location: (({ file, line }) => ({ path: file, line }))(a.code[0] ?? a.reachedFrom[0]) });
+      // backend routes the frontend reaches: the screen evidence joins the existing finding for the same route (one root cause)
+      for (const a of securityGraph.a2b) {
+        if (a.kind !== "authentication" || !a.reachedFrom.length || a.status !== "action" || !a.code[0]) continue;
+        const at = a.code[0];
+        const existing = rows.find((r) => r.category === "Code" && r.location?.path === at.file && r.location.line === at.line && /認証のない/.test(r.title));
+        const screen = `画面からの呼び出し: ${a.reachedFrom.slice(0, 3).map((s) => `${s.file}:${s.line}`).join("、")}。${a.reason}`;
+        if (existing) {
+          // the backend analysis already reported this route: one root cause, so the same row gets the screen evidence
+          // (re-added through addRows so its limits apply to the new status)
+          if (existing.evidence.includes("画面からの呼び出し")) continue;
+          rows.splice(rows.indexOf(existing), 1);
+          addRows({ ...existing, status: "action", severity: existing.severity ?? "HIGH", evidence: `${existing.evidence} ${screen}` });
+        }
+        else addRows({ ...item("Code", "画面から呼ばれる認証のないAPI", "action", `${a.method} ${a.endpoint}: ${screen}`, "このAPIに管理画面と同じ認証・権限の依存関係を付けるか、画面を権限のあるAPIに切り替える。"),
+          severity: "HIGH", location: { path: at.file, line: at.line } });
+      }
+      if (fe && fe.unparsed.length) coverage.frontendUnparsed = fe.unparsed.length;
+    } catch {
+      addRows({ ...item("Code", "解析の一部を完了できなかった（画面とAPIの関係）", "unknown", "画面とAPIの関係の解析中にエラーが起きたため、この解析による結果は表示されていません。問題が「ない」とは言えません。", "フォルダを分けて診断し直してください。") });
+    }
+  }
+  return { securityGraph, rows, read, omitted, unsupported, unreadable, skippedRules, skipped: excluded,
     pending: candidates.length - processed, incomplete, unretained, scanProgress, catalogIncomplete, runtimePlan: [...runtimePlan.values()],
     languages: [...languages], frameworks: [...frameworks], lockKinds: lockKinds.size, packageCount, coverage };
 }

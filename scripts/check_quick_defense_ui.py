@@ -25,7 +25,8 @@ from scripts.check_diagnosis_ui import Backend, free_port, wait_for_web  # noqa:
 from scripts.quick_defense_holdout import write_fixture  # noqa: E402
 
 # what the page shows for each category (web/src/lib/quickDefense.ts categoryLabels)
-LABEL = {"ARTEX": "攻撃経路になりうる設定", "CVE": "既知の脆弱性（CVE）", "Claude Code": "AIコーディング支援ツールの権限"}
+LABEL = {"ARTEX": "攻撃経路になりうる設定", "CVE": "既知の脆弱性（CVE）", "Code": "アプリのコード（認証・認可・データの流れ）",
+         "Claude Code": "AIコーディング支援ツールの権限"}
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -78,7 +79,7 @@ def main():
                 page.goto(base + "/dashboard")
                 started = time.monotonic()
                 page.get_by_role("link", name=re.compile("^ソースコードを診断する")).click()
-                expect(page.get_by_role("checkbox")).to_have_count(3)
+                expect(page.get_by_role("checkbox")).to_have_count(4)
                 assert all(item.is_checked() for item in page.get_by_role("checkbox").all())
                 refresh_requests = []
                 archive = {"id": "CVE-2018-27182", "affected": [
@@ -172,13 +173,13 @@ def main():
                     expect(section).to_be_visible()
                     elapsed = time.monotonic() - scan_start
                     for category, title in (("ARTEX", "EC2起動テンプレートのメタデータ保護"),
-                                            ("Claude Code", "外部入力とHTML出力")):
-                        status = unknown if category == "Claude Code" and unknown else expected
+                                            ("Code", "外部入力とHTML出力")):
+                        status = unknown if category == "Code" and unknown else expected
                         expect(section.get_by_text(f"{LABEL[category]} ／ {title} ／ {status}", exact=True)).to_be_visible()
                     expect(section.get_by_text("既知の脆弱性（CVE） ／ CVE-2021-41773 ／ 未確認", exact=True)).to_be_visible()
                     assert "never-display-this" not in page.locator("body").inner_text()
                     expect(section.get_by_text("対象外 2件 ／ ファイル上限 1件", exact=False)).to_be_visible()
-                    expect(section.get_by_text("AIコーディング支援ツールの権限 ／ 外部入力とHTML出力", exact=False)).to_have_count(1)
+                    expect(section.get_by_text("アプリのコード（認証・認可・データの流れ） ／ 外部入力とHTML出力", exact=False)).to_have_count(1)
                     measured.append(round(elapsed, 3))
                 scan("対策が必要", "")
                 defense = page.get_by_role("region", name="実行時の防御確認")
@@ -265,7 +266,7 @@ def main():
                 expect(section).to_be_visible()
                 expect(cached_match).to_have_count(0)
                 update_details.click()
-                finding = section.get_by_text("AIコーディング支援ツールの権限 ／ 外部入力とHTML出力 ／ 対策が必要", exact=True)
+                finding = section.get_by_text("アプリのコード（認証・認可・データの流れ） ／ 外部入力とHTML出力 ／ 対策が必要", exact=True)
                 finding.click()
                 expect(finding.locator("..").get_by_text("修正方法", exact=True)).to_be_visible()
                 expect(finding.locator("..").get_by_text("database/dataAccess.ts:1", exact=True)).to_be_visible()
@@ -348,10 +349,10 @@ def main():
                     ("ARTEX", "Kubernetesの外向き通信", "対策が必要", "network-policy.json:12"),
                     ("ARTEX", "Kubernetesの権限範囲", "未確認", "role-manifest.json:7"),
                     ("ARTEX", "コンテナの既定ユーザー", "対策が必要", "Dockerfile:2"),
-                    ("Claude Code", "外部入力とHTML出力", "対策が必要", "database/render.ts:3"),
-                    ("Claude Code", "外部入力とHTML出力", "設定・コードを確認", "database/render.ts:7"),
-                    ("Claude Code", "Gitleaksの資格情報候補", "未確認", "literal.ts:3"),
-                    ("Claude Code", "ソース内の秘密鍵形式", "未確認", "literal.ts:2"),
+                    ("Code", "外部入力とHTML出力", "対策が必要", "database/render.ts:3"),
+                    ("Code", "外部入力とHTML出力", "設定・コードを確認", "database/render.ts:7"),
+                    ("Code", "Gitleaksの資格情報候補", "未確認", "literal.ts:3"),
+                    ("Code", "ソース内の秘密鍵形式", "未確認", "literal.ts:2"),
                     ("CVE", "CVE-2099-40101", "対策が必要", "package-lock.json:12"),
                     ("CVE", "CVE-2099-40102", "対策が必要", "requirements.txt:1"),
                     ("CVE", "CVE-2099-40103", "対策が必要", "go.mod:5"),
@@ -361,7 +362,7 @@ def main():
                     summary.click()
                     expect(summary.locator("..").get_by_text(location, exact=True)).to_be_visible()
                 expect(section.get_by_text("CVE-2099-40104", exact=False)).to_have_count(0)
-                expect(section.get_by_text("AIコーディング支援ツールの権限 ／ Gitleaksの資格情報候補", exact=False)).to_have_count(1)
+                expect(section.get_by_text("アプリのコード（認証・認可・データの流れ） ／ Gitleaksの資格情報候補", exact=False)).to_have_count(1)
                 assert "SYNTHETIC_ONLY" not in section.inner_text()
                 assert "REDACTED" not in section.inner_text()
                 assert "/outside" not in section.inner_text()

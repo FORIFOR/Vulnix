@@ -18,8 +18,11 @@ const packages = source("projectPackages", {
   "@renovatebot/pep440": import.meta.resolve("@renovatebot/pep440"),
 });
 const flow = source("pythonFlow", {});
-const { scanProject, limits } = await import(source("projectDefense", {
-  "./quickDefense": quick, "./projectPackages": packages, "./runtimePlan": source("runtimePlan", {}), "./pythonFlow": flow, "./fixPatch": source("fixPatch", { "./pythonFlow": flow }), typescript: import.meta.resolve("typescript"),
+const pyAst = source("pyAst", {});
+const pyGraph = source("pyGraph", { "./pyAst": pyAst });
+const pyChecks = source("pyChecks", { "./pyAst": pyAst, "./pyGraph": pyGraph });
+const { scanProject, limits, classifyPath } = await import(source("projectDefense", {
+  "./quickDefense": quick, "./projectPackages": packages, "./runtimePlan": source("runtimePlan", {}), "./pythonFlow": flow, "./fixPatch": source("fixPatch", { "./pythonFlow": flow }), "./pythonApp": source("pythonApp", {}), "./pyAst": pyAst, "./pyGraph": pyGraph, "./pyChecks": pyChecks, "./pyTaint": source("pyTaint", { "./pyAst": pyAst }), "./pyRules": source("pyRules", { "./pyAst": pyAst }), "./security-graph/frontendAnalyzer": source("security-graph/frontendAnalyzer", { typescript: import.meta.resolve("typescript") }), "./security-graph/graph": source("security-graph/graph", {}), typescript: import.meta.resolve("typescript"),
   yaml: import.meta.resolve("yaml"),
 }));
 const fixture = (path, contents) => ({ path: `project/${path}`, file: new File([contents], path.split("/").at(-1)) });
@@ -312,4 +315,31 @@ test("Claude Code: an allow-everything rule is reported as found, its real effec
   assert.match(withDeny.evidence, /拒否・確認のルールもありますが/);
   assert.equal((await agent({ permissions: { defaultMode: "bypassPermissions" } })).status, "action");
   assert.equal((await agent({ permissions: { allow: ["Bash(npm run test:*)"] } })).status, "unknown");
+});
+
+test("reference copies of other code are not diagnosed as the product", () => {
+  assert.equal(classifyPath("proj/docs/spec/_zip-source/app/api/routes.py"), null);
+  assert.equal(classifyPath("proj/docs/spec/_zip-source/requirements.txt"), null);
+  assert.equal(classifyPath("proj/vendored/lib/x.py"), null);
+  assert.equal(classifyPath("proj/docs/example/requirements.txt"), null);
+  assert.notEqual(classifyPath("proj/app/routes/tasks.py"), null);
+  assert.notEqual(classifyPath("proj/requirements.txt"), null);
+});
+
+test("frontend and backend picked as two folders: paths keep each folder's name, and the screen links to the API it calls", async () => {
+  const at = (top, path, contents) => ({ path: `${top}/${path}`, file: new File([contents], path.split("/").at(-1)) });
+  const report = await scanProject([
+    at("web", "app/admin/page.tsx", "export default function P() { useSWR('/admin/users', f); useSWR('/stats/daily', f); return null }"),
+    at("api", "app/routes.py", "from fastapi import APIRouter, Depends\nrouter = APIRouter()\n\n@router.get('/admin/users')\ndef users(u=Depends(require_admin)):\n    return []\n\n@router.get('/stats/daily')\ndef daily():\n    return db.collection('sessions').get()\n"),
+    at("api", "requirements.txt", "fastapi==0.110.0\n"),
+  ], { vulnerabilities: [], osv: [] });
+  assert.ok(report.rows.some((r) => r.location?.path === "api/app/routes.py"));
+  const g = report.securityGraph;
+  assert.equal(g.stats.matched, 2);
+  const daily = g.a2b.find((a) => a.kind === "authentication" && a.endpoint === "/stats/daily");
+  assert.equal(daily.status, "action");
+  assert.deepEqual(daily.reachedFrom.map((r) => r.file), ["web/app/admin/page.tsx"]);
+  // one folder: paths stay relative to it
+  const single = await scanProject([fixture("app/main.py", "print(1)\n")], { vulnerabilities: [], osv: [] });
+  assert.ok(!single.rows.some((r) => r.location?.path?.startsWith("project/")));
 });

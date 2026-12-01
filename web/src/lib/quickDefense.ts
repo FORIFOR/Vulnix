@@ -1,4 +1,4 @@
-type Category = "ARTEX" | "CVE" | "Claude Code";
+type Category = "ARTEX" | "CVE" | "Code" | "Claude Code";
 type Status = "confirmed" | "action" | "unknown" | "na";
 export type ResultLocation = { path: string; line?: number; dependency?: string; ecosystem?: string; version?: string; fixed?: string[];
   /** whether scanned source imports the package by name (absent: not determined) */
@@ -17,15 +17,18 @@ export type FixCandidate = {
   projectRecheck: "cleared" | "still_found";
 };
 type Result = { severity?: Severity; location?: ResultLocation; locations?: ResultLocation[]; category: Category; title: string; status: Status; evidence: string; risk: string; fix: string; retest: string; patch?: FixCandidate;
+  /** an example of the fix in code, for a rule that has no automatic patch (review before use) */
+  fixCode?: string;
   /** every place it was found is test code (tests/, fixtures/, *.test.ts ...): still checked and shown, kept apart */
   testCode?: boolean };
 type RecordValue = Record<string, unknown>;
 
-export const categories = ["ARTEX", "CVE", "Claude Code"] as const;
+export const categories = ["ARTEX", "CVE", "Code", "Claude Code"] as const;
 /** What a user sees for each category (the keys stay internal). */
 export const categoryLabels: Record<Category, string> = {
   ARTEX: "攻撃経路になりうる設定",
   CVE: "既知の脆弱性（CVE）",
+  Code: "アプリのコード（認証・認可・データの流れ）",
   "Claude Code": "AIコーディング支援ツールの権限",
 };
 export const labels: Record<Status, string> = {
@@ -166,7 +169,7 @@ export function checkSource(source: string): Result {
   const candidates = source.split(/\r?\n/).flatMap((line, index) =>
     /\bdangerouslySetInnerHTML\b|\.innerHTML\s*=/.test(line) ? [index + 1] : []).slice(0, 20);
   return {
-    category: "Claude Code", title: "JavaScript / JSX のHTML書き込み候補", status: "unknown",
+    category: "Code", title: "JavaScript / JSX のHTML書き込み候補", status: "unknown",
     evidence: candidates.length
       ? `確認候補は ${candidates.join("、")}行目。コメントや安全な固定値も候補に含まれます。`
       : "対象の書き込みパターンは見つかりませんでした。間接呼び出しや別ファイルのデータ経路は未確認です。",

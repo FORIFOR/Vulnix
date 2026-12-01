@@ -1,0 +1,12 @@
+# Outbound traffic from the isolated VM: loopback and replies only. The counter records every blocked attempt.
+table inet vulnix_egress
+delete table inet vulnix_egress
+table inet vulnix_egress {
+  counter blocked {}
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oif "lo" accept
+    ct state established,related accept
+    counter name blocked drop
+  }
+}

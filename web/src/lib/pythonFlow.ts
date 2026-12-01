@@ -221,7 +221,7 @@ const SINKS: Sink[] = [
   { kind: "command", pattern: /(?<![\w.])subprocess\.(?:run|call|check_call|check_output|Popen)\s*\(/g, requires: /\bshell\s*=\s*True\b/ },
   { kind: "code", pattern: /(?<![\w.])(?:eval|exec)\s*\(/g },
   { kind: "template", pattern: /(?<![\w.])(?:flask\.)?(?:render_template_string|Markup|mark_safe)\s*\(/g },
-  { kind: "xss", pattern: /(?<![\w.])(?:flask\.)?(?:make_response|HttpResponse)\s*\(/g },
+  { kind: "xss", pattern: /(?<![\w.])(?:flask\.)?(?:make_response|HttpResponse|HTMLResponse)\s*\(/g },
   { kind: "path", pattern: /(?<![\w.])(?:codecs\.|io\.|os\.)?open\s*\(|(?<![\w.])(?:flask\.)?(?:send_file|FileResponse)\s*\(/g },
   { kind: "ssrf", pattern: /(?<![\w.])(?:requests|httpx)\.(?:get|post|put|patch|delete|head)\s*\(|(?<![\w])urlopen\s*\(/g },
   { kind: "ssrf", pattern: /(?<![\w.])(?:requests|httpx)\.request\s*\(/g, arg: 1 },
