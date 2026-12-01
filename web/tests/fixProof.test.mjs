@@ -55,8 +55,15 @@ test("new server errors or a refused caller's change anywhere fail the proof", (
   assert.equal(proveFixes(before, crashing, { ...ok, repeat: crashing })[0].conditions.find((c) => c.key === "errors").state, "fail");
   const leaky = fixed(good);
   leaky.results[1] = check("b", "defended", { subject: o("allow", "allowed"), other_org: o("deny", "defended", { state_changed: true }) });
-  assert.equal(unintendedChanges(leaky).length, 1);
+  assert.equal(unintendedChanges(before, leaky).length, 1);  // b was defended before: the change is new
   assert.equal(proveFixes(before, leaky, { ...ok, repeat: leaky })[0].outcome, "failed");
+  // another, still unfixed finding that already changed data before this fix is not this fix's side effect
+  const two = { ...before, results: [...before.results, check("c", "exploited", { subject: o("allow", "allowed"), other_org: o("deny", "exploited", { state_changed: true }) })] };
+  const oneFixed = fixed(good);
+  oneFixed.results.push(check("c", "exploited", { subject: o("allow", "allowed"), other_org: o("deny", "exploited", { state_changed: true }) }));
+  assert.equal(unintendedChanges(two, oneFixed).length, 0);
+  const [a] = proveFixes(two, oneFixed, { ...ok, repeat: oneFixed });
+  assert.equal(a.conditions.find((c) => c.key === "data").state, "pass");
 });
 
 test("runs that did not start from a reset database, or rewrote the caller's own record, prove nothing", () => {

@@ -39,9 +39,13 @@ export function newErrors(before: Run, after: Run): string[] {
 }
 
 /** Records a refused caller changed anywhere in the fixed copy's run (the read-back saw a change). */
-export function unintendedChanges(after: Run): string[] {
-  // the subject's record changed, or the request rewrote the refused caller's own record instead
-  return after.results.flatMap((a) => Object.entries(a.roles ?? {}).filter(([, o]) => o.expect === "deny" && (o.state_changed === true || o.own_changed === true))
+/** Changes by a refused caller that the fix introduced: the subject's record changed, or the request rewrote the
+ * refused caller's own record. A change the same caller already made before the fix belongs to another (still
+ * unfixed) finding, judged by that finding's own proof. */
+export function unintendedChanges(before: Run, after: Run): string[] {
+  const prev = new Map(before.results.map((c) => [c.id, c]));
+  const changed = (o?: Obs) => !!o && o.expect === "deny" && (o.state_changed === true || o.own_changed === true);
+  return after.results.flatMap((a) => Object.entries(a.roles ?? {}).filter(([role, o]) => changed(o) && !changed(prev.get(a.id)?.roles?.[role]))
     .map(([role, o]) => `${a.method} ${a.path}（${role}${o.own_changed ? "：自分の記録が変更された" : ""}）`));
 }
 
@@ -50,7 +54,7 @@ export function proveFixes(before: Run, after: Run, opts: { repeat?: Run | null;
   const again = opts.repeat ? new Map(opts.repeat.results.map((c) => [c.id, c])) : null;
   const regress = regressions(before, after);
   const errors = newErrors(before, after);
-  const changes = unintendedChanges(after);
+  const changes = unintendedChanges(before, after);
   const sameOps = [...ops(before)].every((k) => ops(after).has(k)) && ops(before).size === ops(after).size;
   const executed = after.bindings?.source?.sha256 ?? null;
   return before.results.filter((c) => c.verdict === "exploited").map((b) => {
@@ -77,7 +81,8 @@ export function proveFixes(before: Run, after: Run, opts: { repeat?: Run | null;
     conds.push({ key: "errors", label: "実行時エラーなし", state: errors.length ? FAIL : PASS,
       detail: errors.length ? `修正後に新しく出たサーバーエラー：${errors.slice(0, 3).join(" ／ ")}` : "修正後の実行で新しいサーバーエラー（5xx）なし" });
     conds.push({ key: "data", label: "意図しないデータ変更なし", state: changes.length ? FAIL : PASS,
-      detail: changes.length ? `拒否されるべき呼び出し元による変更：${changes.slice(0, 3).join(" ／ ")}` : "全項目の読み戻しで、拒否されるべき呼び出し元による変更なし" });
+      detail: changes.length ? `修正後に新たに生じた、拒否されるべき呼び出し元による変更：${changes.slice(0, 3).join(" ／ ")}`
+        : "全項目の読み戻しで、修正によって新たに生じた変更なし（修正前から残る他の脆弱性は、その項目で判定）" });
     conds.push({ key: "api", label: "API互換性", state: sameOps ? PASS : FAIL, detail: sameOps ? `API操作 ${ops(after).size}件が修正前と同一` : "API操作の一覧が修正前と異なる" });
     conds.push({ key: "repeat", label: "再現性", state: !again ? UNV : again.get(b.id)?.verdict === a?.verdict ? PASS : FAIL,
       detail: !again ? "修正後の実行は1回のみ（もう一度実行すると確認できる）" : `修正後の2回の実行で同じ判定（${again.get(b.id)?.verdict ?? "なし"}）` });
