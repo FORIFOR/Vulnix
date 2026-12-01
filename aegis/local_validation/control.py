@@ -40,6 +40,8 @@ ACTIVE_RUNS = threading.BoundedSemaphore(1)
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAFE = re.compile(r"^[A-Za-z0-9_./~-]{1,200}$")
 FIELDS = ("org", "id", "title", "vm", "workdir", "plan", "source", "source_prefix", "seed", "tokens", "prepare")
+# a copy of an environment's code with a proposed fix applied: the original code it was made from, and the patch
+OPTIONAL_FIELDS = ("base_source", "patch")
 
 
 def load_environments(path: Path) -> dict[str, dict[str, dict]]:
@@ -49,9 +51,9 @@ def load_environments(path: Path) -> dict[str, dict[str, dict]]:
         raise ValueError("runtime validation registry must not be readable by other users (chmod 600)")
     out: dict[str, dict[str, dict]] = {}
     for e in json.loads(path.read_text()):
-        if set(e) != set(FIELDS):
+        if not set(FIELDS) <= set(e) <= set(FIELDS) | set(OPTIONAL_FIELDS) or ("base_source" in e) != ("patch" in e):
             raise ValueError("runtime validation environment has unexpected fields")
-        for k in ("vm", "workdir", "plan", "source", "seed", "tokens"):
+        for k in ("vm", "workdir", "plan", "source", "seed", "tokens", *(k for k in OPTIONAL_FIELDS if k in e)):
             if not SAFE.match(str(e[k])):
                 raise ValueError(f"unsafe {k} in runtime validation environment")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", e["id"]) or not re.fullmatch(r"[\w./-]{0,40}", e["source_prefix"]):
@@ -175,6 +177,22 @@ class RuntimeValidationControl:
             raise ValueError("隔離環境から読み取った検証計画またはコードの情報が不正です") from None
         d = {"plan": plan, "plan_sha256": plan_digest(plan), "source": {"sha256": source["sha256"], "files": source["files"], "prefix": source["prefix"]},
              "checked_at": time.time()}
+        if env.get("base_source"):
+            # a fixed copy: the code it was made from (must be the code selected on the screen) and the proposed patch
+            rc, more = self.shell(env["vm"], (f"cd {env['workdir']} && python3 -c 'import json,sys; from aegis.local_validation.attest import fix_info; "
+                                              f"print(json.dumps(fix_info(*sys.argv[1:4])))' {env['base_source']} '{env['source_prefix']}' {env['patch']}"), 120)
+            try:
+                extra = json.loads(more.strip()) if rc == 0 else None
+                base, patch = extra["base"], extra["patch"]
+                if not (re.fullmatch(r"[0-9a-f]{64}", str(base.get("sha256", ""))) and isinstance(base.get("files"), int)
+                        and isinstance(patch, str) and len(patch) <= 300000):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise ValueError("修正案を適用したコピーの元のコードを確認できません") from None
+            import hashlib
+            d["base"] = {"sha256": base["sha256"], "files": base["files"], "prefix": env["source_prefix"]}
+            d["patch"] = patch
+            d["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
         self.described[env_id] = d
         return d
 

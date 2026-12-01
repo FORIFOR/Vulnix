@@ -11,7 +11,9 @@ const btn = "rounded-lg border border-zinc-300 px-3 py-1.5 text-sm font-medium h
 const primary = "rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900";
 type Described = { plan: { title: string; environment: string; checks: { id: string; method: string; path: string }[];
   unplanned?: { method: string; path: string; reason: string }[] }; plan_sha256: string;
-  source: { sha256: string; files: number; prefix: string }; checked_at: number };
+  source: { sha256: string; files: number; prefix: string }; checked_at: number;
+  /** a copy with a proposed fix: the original code it was made from (the selected folder) and the patch */
+  base?: { sha256: string; files: number; prefix: string }; patch?: string; patch_sha256?: string };
 type Job = { id: string; environment: string; requester: string; status: string; plan_sha256: string; source_sha256: string;
   started_at: number | null; finished_at: number | null; approval: { status: string; decided_by: string | null } | null;
   receipt: { run_id: string; receipt_sha256: string; approved_by: string; result: RuntimeRun } | null };
@@ -65,17 +67,24 @@ export function RuntimeValidation({ files, onResult, locate }: { files: File[]; 
     return () => { current = false; };
   }, [prefix, files]);
   const mine = local && local.files === files && local.prefix === prefix ? { sha256: local.sha256, files: local.files_ } : undefined;
-  const same = !!(described && mine && mine.files > 0 && mine.sha256 === described.source.sha256);
+  // the environment holds the selected code itself, or a copy of it with a proposed fix applied
+  const same = !!(described && mine && mine.files > 0 && mine.sha256 === (described.base ?? described.source).sha256);
 
   const result = job?.status === "completed" && job.environment === env?.id ? job.receipt?.result ?? null : null;
-  const resultSame = !!(result && same && result.bindings?.source?.sha256 === mine?.sha256);
+  const resultSame = !!(result && same && described && result.bindings?.source?.sha256 === described.source.sha256);
   useEffect(() => { onResult(resultSame ? result : null); }, [resultSame, result, onResult]);
   // results seen on this screen, for the comparison (another configuration, or the code before a fix)
   const [history, setHistory] = useState<{ key: string; run: RuntimeRun; title: string }[]>([]);
   const shownKey = resultSame && result ? result.report_sha256 : null;
   if (shownKey && result && env && !history.some((h) => h.key === shownKey))
     setHistory([...history, { key: shownKey, run: result, title: env.title }].slice(-6));
-  const previous = shownKey ? [...history].reverse().find((h) => h.key !== shownKey) ?? null : null;
+  // for a fixed copy the comparison is always against the original code's run; another run of the same copy shows
+  // whether the result repeats
+  const isFix = !!described?.base;
+  const previous = shownKey ? [...history].reverse().find((h) => h.key !== shownKey && (!isFix || h.title !== env?.title)) ?? null : null;
+  const repeat = shownKey && isFix ? [...history].reverse().find((h) => h.key !== shownKey && h.title === env?.title)?.run ?? null : null;
+  const fixInfo = isFix && previous ? { repeat, approvedSource: job?.source_sha256 ?? null,
+    originalUnchanged: mine ? mine.sha256 === described?.base?.sha256 && mine.sha256 === previous.run.bindings?.source?.sha256 : null } : undefined;
 
   const act = async (body: Record<string, unknown>) => {
     setBusy(true); setError("");
@@ -116,7 +125,8 @@ export function RuntimeValidation({ files, onResult, locate }: { files: File[]; 
       {env && <>
         <p className="text-xs text-zinc-500">{env.title}{described ? ` ／ ${described.plan.checks.length}項目 ／ 計画 ${described.plan_sha256.slice(0, 12)}…` : ""}</p>
         {described && <p className={`text-xs ${same ? "text-green-800 dark:text-green-300" : "text-amber-800 dark:text-amber-300"}`}>
-          {same ? `隔離環境のコードは、選択したフォルダと一致しています（${described.source.files}ファイル）。`
+          {same ? (described.base ? `隔離環境のコードは、選択したフォルダに修正案（${(described.patch ?? "").split("\n").filter((l) => /^[+-][^+-]/.test(l)).length}行の変更）を適用したコピーです。選択したフォルダと一致しています（${described.base.files}ファイル）。`
+            : `隔離環境のコードは、選択したフォルダと一致しています（${described.source.files}ファイル）。`)
             : mine ? `隔離環境のコード（${described.source.files}ファイル・${described.source.sha256.slice(0, 12)}…）が、選択したフォルダ（${mine.files}ファイル・${mine.sha256.slice(0, 12)}…）と一致しません。結果は表示しません。`
             : "選択したフォルダのコードと照合しています…"}</p>}
         {described?.plan.unplanned?.length ? <details className="text-xs"><summary>計画を作れなかった操作 {described.plan.unplanned.length}件（評価から除外せず記録）</summary>
@@ -138,7 +148,7 @@ export function RuntimeValidation({ files, onResult, locate }: { files: File[]; 
         </div>
         {resultSame && result && env && (() => {
           const canReverify = !!(view?.may_request && !active && described && same && view.available);
-          const results = <RuntimeResults run={result} title={env.title} previous={previous} locate={locate}
+          const results = <RuntimeResults run={result} title={env.title} previous={previous} locate={locate} patch={described?.patch} fixInfo={fixInfo}
             onReverify={canReverify ? () => { if (!busy && !active) void act({ action: "request", environment: env.id, plan_sha256: described!.plan_sha256, source_sha256: described!.source.sha256 }); } : undefined}
             reverifyBusy={busy} reverifyNote="修正したコードを隔離環境に反映すると、同じ計画で再検証を依頼できます（別の承認責任者の承認後に実行）。" />;
           // the results get their own place on the page (sections of their own, full width), not this control box
@@ -185,6 +195,9 @@ export function RuntimeApprovalRequest() {
       <p className="text-xs">{env?.title ?? job.environment}{plan ? ` ／ ${plan.plan.checks.length}項目` : ""} ／ 計画 {job.plan_sha256.slice(0, 12)}… ／ コード {job.source_sha256.slice(0, 12)}…</p>
       {plan && <details className="text-xs"><summary>試す要求の一覧</summary>
         <ul className="mt-1 space-y-0.5">{plan.plan.checks.map((c) => <li key={c.id}><code>{c.method} {c.path}</code></li>)}</ul></details>}
+      {plan?.patch !== undefined && <details open className="text-xs"><summary>適用した修正案（隔離環境のコピーだけに適用・元のコードは変更しない）</summary>
+        <pre className="mt-1 max-h-64 overflow-auto rounded bg-zinc-50 p-2 dark:bg-zinc-900">{plan.patch.split("\n").map((l, i) =>
+          <span key={i} className={l.startsWith("+") && !l.startsWith("+++") ? "block text-emerald-700 dark:text-emerald-300" : l.startsWith("-") && !l.startsWith("---") ? "block text-red-700 dark:text-red-300" : "block"}>{l}</span>)}</pre></details>}
       <p className="text-xs text-zinc-600 dark:text-zinc-300">合成データだけを使い、外部通信を遮断した環境で実行します。承認は1回限りで、開始は依頼者が行います。</p>
       {error && <p role="alert" className="text-xs text-red-700 dark:text-red-300">{error}</p>}
       <div className="flex gap-2">

@@ -166,7 +166,8 @@ def validate(raw: dict) -> dict:
                     raise PlanError(f"check {cid}: probe_auth is emulator-owner or absent")
                 state = {"probe": str(state["probe"]), **({"probe_auth": state["probe_auth"]} if state.get("probe_auth") else {})}
         # judged on the normalised state: the privilege is really read back (login, who-am-I route, field)
-        if allow_proof == "privilege" and (kind != "privilege_escalation" or "allow" in expect.values() or not isinstance(state, dict)
+        # a privilege check: only an administrator may be the allowed caller (granting the privilege legitimately)
+        if allow_proof == "privilege" and (kind != "privilege_escalation" or any(e == "allow" and r != "admin" for r, e in expect.items()) or not isinstance(state, dict)
                                            or not {"login", "me", "field"} <= set(state)):
             raise PlanError(f"check {cid}: a privilege check reads the new account's privilege back and has no allowed role")
         if method not in ("GET", "HEAD") and state is None:

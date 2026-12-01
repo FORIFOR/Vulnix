@@ -113,6 +113,46 @@ def role_enums(root: Path) -> dict:
     return out
 
 
+PRIVILEGED = re.compile(r"admin|super|owner|root|staff|employee|manager|moderator|operator", re.I)
+
+
+def _literal_accounts(root: Path):
+    for f in sorted(_py_files(root)):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tree = ast.parse(f.read_text(errors="replace"))
+        except SyntaxError:
+            continue
+        for c in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+            kw = {k.arg: k.value for k in c.keywords if k.arg}
+            user, pw = kw.get("username") or kw.get("email"), kw.get("password")
+            if not (isinstance(user, ast.Constant) and isinstance(user.value, str) and isinstance(pw, ast.Constant) and isinstance(pw.value, str)):
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,64}", user.value) or not 1 <= len(pw.value) <= 128:
+                continue
+            role = kw.get("role") or kw.get("is_admin") or kw.get("is_superuser")
+            privileged = (isinstance(role, ast.Constant) and role.value is True) or (role is not None and PRIVILEGED.search(ast.unparse(role)) is not None)
+            yield {"username": user.value, "role": ast.unparse(role) if role is not None else None, "privileged": privileged,
+                   "file": str(f.relative_to(root)), "line": c.lineno}, pw.value
+
+
+def hardcoded_credentials(root: Path) -> list[dict]:
+    """Static finding: accounts the code creates with a password written in the source (user, role, place; the
+    password itself is never reported)."""
+    return [info for info, _ in _literal_accounts(root)]
+
+
+def test_admin_from_code(root: Path) -> dict | None:
+    """Preparing the isolated copy's administrator test account (a separate step from the finding above): a privileged
+    account the app's own start-up data creates with a literal password. In the isolated copy it is synthetic; a random
+    password is never guessed."""
+    for info, pw in _literal_accounts(root):
+        if info["privileged"]:
+            return {"username": info["username"], "password": pw, "from": f"{info['file']}:{info['line']}"}
+    return None
+
+
 def detect(source: str) -> dict:
     top = Path(source).expanduser().resolve()
     found = []
@@ -201,7 +241,7 @@ def detect(source: str) -> dict:
         minor = int(m.group(1)) if m else None
     frontend = sorted(str(p.parent.relative_to(top)) for p in top.rglob("package.json") if "node_modules" not in p.parts)[:5]
     return {"framework": kind, "root": str(root.relative_to(top)) if root != top else "", "entry": f"{_module(entry, root)}:{var}",
-            "deps_root": str(deps_root.relative_to(top)) if deps_root != top else "", "enums": role_enums(root),
+            "deps_root": str(deps_root.relative_to(top)) if deps_root != top else "", "enums": role_enums(root), "hardcoded_credentials": hardcoded_credentials(root),
             "requirements": requirements, "dependencies": deps, "python_minor": minor, "database": db,
             "settings": _settings(root), "env_names": sorted(set(re.findall(r"os\.(?:environ\.get|getenv)\(\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]", code))
                                                              | set(re.findall(r"os\.environ\[\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]\s*\]", code))),
@@ -448,6 +488,12 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
            **({"firebase": {"project": FIREBASE_PROJECT, "admin_uid": FIREBASE_ADMIN_UID, "rules": prof.get("rules")}} if prof["database"] == "firebase" else {})}
     write_remote(vm, f"{base}/dyn/app.json", json.dumps(app))
     write_remote(vm, f"{base}/dyn/hints.json", json.dumps({"_enums": prof.get("enums") or {}}))
+    if not admin:
+        # no administrator in the settings: the test account comes from a privileged account of the start-up data
+        seeded = test_admin_from_code(Path(source).expanduser().resolve() / prof["root"])
+        if seeded:
+            admin = {"username": seeded["username"], "password": seeded["password"]}
+            log(f"administrator test account for the isolated copy: {seeded['username']} ({seeded['from']})")
     if admin:
         write_remote(vm, f"{base}/dyn/admin.json", json.dumps(admin))
     # --- isolate and prepare ---------------------------------------------------------------------------------------
@@ -462,6 +508,61 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
     result = json.loads(out.strip().splitlines()[-1])
     return {"profile": {k: v for k, v in prof.items() if k != "settings"}, "settings": [f["name"] for f in prof["settings"]],
             "admin_from_settings": bool(admin), "prepare": result, "timings": {k: round(v, 1) for k, v in timings.items()}}
+
+
+def fix_variant(source: str, patch_file: str, vm: str, slot: str, registry: str, env_id: str, org: str = "default", log=print) -> dict:
+    """A disposable copy of an environment's application with a proposed fix applied (never the original code): same
+    container, its own slot, port and database, prepared and planned the same way. Registered as <env_id>-fix with the
+    original code and the patch, so the screen can show "the selected code + this fix" and compare the runs."""
+    import hashlib
+    import shutil
+    import tempfile
+    if not SAFE_NAME.match(slot) or not SAFE_NAME.match(env_id) or not (SAFE_NAME.match(vm) or DOCKER_VM.match(vm)):
+        raise BuildError("unsafe VM, slot or id")
+    patch = Path(patch_file).read_text()
+    rels = sorted(set(re.findall(r"^\+\+\+ b/(\S+)$", patch, re.M)))
+    if not rels or any(not SAFE_REL.match(r) or ".." in r for r in rels) or len(patch) > 300000:
+        raise BuildError("the patch must change plain relative files")
+    src = Path(source).expanduser().resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        for r in rels:
+            (Path(tmp) / r).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / r, Path(tmp) / r)
+        p = subprocess.run(["patch", "-p1", "-d", tmp, "--batch", "--forward", "--silent"], input=patch, text=True, capture_output=True)
+        if p.returncode != 0:
+            raise BuildError("the patch does not apply to the selected code")
+        fixed = {r: (Path(tmp) / r).read_text() for r in rels}
+    app = json.loads(sh(vm, f"cat ~/slots/{slot}/dyn/app.json"))
+    base, fix = f"~/slots/{slot}", f"~/slots/{slot}-fix"
+    busy_check(vm)
+    sh(vm, f"for f in {fix}/dyn/app.pid; do [ -f $f ] && kill -TERM -$(cat $f) 2>/dev/null; done; rm -rf {fix}/app {fix}/dyn/running-source {fix}/dyn/initialized; "
+           f"mkdir -p {fix}/dyn && cp -a {base}/app {fix}/app && (cp {base}/dyn/hints.json {base}/dyn/admin.json {fix}/dyn/ 2>/dev/null; true)")
+    cwd = app["cwd"].replace(f"/slots/{slot}/", f"/slots/{slot}-fix/")
+    for r in rels:
+        # the copy must hold exactly the code the fix was made from
+        theirs = sh(vm, f"sha256sum {cwd}/{r} | cut -c1-64").strip()
+        if theirs != hashlib.sha256((src / r).read_bytes()).hexdigest():
+            raise BuildError(f"the environment's {r} is not the selected code")
+        write_remote(vm, f"{cwd}/{r}", fixed[r])
+    write_remote(vm, f"{fix}/dyn/fix.patch", patch)
+    text = json.dumps(app).replace(f"/slots/{slot}/", f"/slots/{slot}-fix/")
+    if app.get("db_name"):
+        text = text.replace(app["db_name"], app["db_name"] + "_fix")
+    variant = json.loads(text)
+    variant.update({"venv": app["venv"], "port": int(app["port"]) + 10})
+    write_remote(vm, f"{fix}/dyn/app.json", json.dumps(variant))
+    out = sh(vm, f"cd ~/vx && python3 -m aegis.local_validation.vmprep prepare --slot {slot}-fix", timeout=900)
+    items = json.loads(Path(registry).expanduser().read_text())
+    orig = next((e for e in items if e["org"] == org and e["id"] == env_id), None)
+    if not orig:
+        raise BuildError("the original environment is not registered")
+    swap = lambda v: v.replace(f"/slots/{slot}/", f"/slots/{slot}-fix/")
+    register(registry, {**{k: orig[k] for k in ("org", "vm", "workdir", "source_prefix", "prepare")},
+                        "id": f"{env_id}-fix", "title": f"{orig['title']}＋修正案（隔離環境のコピーに適用）",
+                        "plan": swap(orig["plan"]), "source": swap(orig["source"]), "seed": swap(orig["seed"]), "tokens": swap(orig["tokens"]),
+                        "prepare": swap(orig["prepare"]) if orig.get("prepare") else orig["prepare"],
+                        "base_source": orig["source"], "patch": f"{fix}/dyn/fix.patch"})
+    return {"files": rels, "prepare": json.loads(out.strip().splitlines()[-1])}
 
 
 def register(registry: str, entry: dict) -> None:
@@ -489,9 +590,14 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--title", required=True)
     ap.add_argument("--set", action="append", default=[], help="NAME=VALUE configuration of the app (e.g. a feature switch)")
     ap.add_argument("--detect-only", action="store_true")
+    ap.add_argument("--fix-patch", help="build <id>-fix: a copy of the environment with this patch applied (the code it was made from is --source)")
     a = ap.parse_args(argv)
     if a.detect_only:
         print(json.dumps(detect(a.source), ensure_ascii=False, indent=1))
+        return
+    if a.fix_patch:
+        print(json.dumps(fix_variant(a.source, a.fix_patch, a.vm, a.slot, a.registry, a.id, a.org, log=lambda m: print(m, file=sys.stderr)),
+                         ensure_ascii=False, indent=1))
         return
     overrides = dict(s.split("=", 1) for s in a.set)
     report = build(a.source, a.vm, a.slot, a.port, overrides, a.prefix, log=lambda m: print(m, file=sys.stderr))

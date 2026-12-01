@@ -299,7 +299,7 @@ def _self_read(spec: dict, ops: list[dict], path: str) -> dict | None:
 
 
 def _body_account_checks(spec: dict, ops: list[dict], o: dict, login, add, checks: list, has_subject: bool = True,
-                         enums: dict | None = None) -> str | None:
+                         enums: dict | None = None, has_admin: bool = False) -> str | None:
     """A change whose body names the account (username/e-mail in the body, not the path):
     - with a role / admin field: the subject must not raise its own privilege (read back as itself);
     - otherwise: another account must not change the subject's account (read back as the subject).
@@ -340,7 +340,8 @@ def _body_account_checks(spec: dict, ops: list[dict], o: dict, login, add, check
                                                                   pkey: SUBJECT_PASSWORD},
                                  "form": lop["content_type"] != "application/json", "me": back["path"], "field": priv,
                                  **({} if value is True else {"value": str(value)})},
-                       "expect": {"subject": "deny"}})
+                       # an administrator granting it is the legitimate use a fix must keep working
+                       "expect": {"subject": "deny", **({"admin": "allow"} if has_admin else {})}})
         return None
     text = next((k for k in props if k not in (ident,) and _text(_deref(spec, props[k])) and not CODE_LIKE.search(k)
                  and not IDENT_FIELD.match(k) and "password" not in k.lower()), None)
@@ -533,12 +534,12 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
             gap(o, "このパラメーターの合成データを作るAPIがない")
             continue
         if o["method"] != "GET":
-            planned = _body_account_checks(spec, ops, o, login, add, checks, "subject" in roles, hints.get("_enums"))
+            planned = _body_account_checks(spec, ops, o, login, add, checks, "subject" in roles, hints.get("_enums"), have_admin)
             if planned:
                 gap(o, planned)
             continue
         cid = "auth." + _name(o["path"])
-        if ACCOUNT_PATH.search(o["path"]) and not ME_PATH.search(o["path"]):
+        if ACCOUNT_PATH.search(o["path"]) and not SELF_PATH.search(o["path"]):  # "my profile" is not a list of accounts
             # a list of accounts: the subject's private data (its e-mail) must reach only those allowed to list
             add("account.list." + _name(o["path"]), kind="information_exposure", method="GET", path=o["path"], params={}, marker=ACCOUNT_MARK,
                 allow_proof="scope", expect={("admin" if have_admin else "subject"): "allow", **deny}, source=h.get("source"),

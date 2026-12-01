@@ -1,7 +1,9 @@
 """Generic isolated environments: detection without running anything, synthetic settings, how environments are
 reached (no shell injection through the registry), and the sign-up choice."""
 
+import json
 import os
+from pathlib import Path
 import shlex
 import tempfile
 import unittest
@@ -74,6 +76,19 @@ class Detect(unittest.TestCase):
         env = envbuild.database_env(p["env_names"], "postgresql://vulnix:pw@127.0.0.1:5432/vx", "vulnix", "pw", "vx")
         self.assertEqual((env["POSTGRES_SERVER"], env["POSTGRES_PASSWORD"]), ("127.0.0.1", "pw"))
         self.assertIn("JWT_SECRET_KEY", envbuild.signing_secrets(p["env_names"]))
+
+    def test_seeded_privileged_accounts_with_literal_passwords(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "init.py", "def load(db):\n    create_user(db, username='boss', password=secrets.token_hex(), role=Role.OWNER)\n"
+                  "    create_user(db, username='mike', password='kaylee123', role=Role.EMPLOYEE)\n"
+                  "    create_user(db, username='c1', password='pw', role=Role.CUSTOMER)\n")
+            finding = envbuild.hardcoded_credentials(Path(d))
+            admin = envbuild.test_admin_from_code(Path(d))
+        # the finding names every literal-password account and never the password; the random one is not literal
+        self.assertEqual([(f["username"], f["privileged"]) for f in finding], [("mike", True), ("c1", False)])
+        self.assertNotIn("kaylee123", json.dumps(finding))
+        # the test account: privileged ones only
+        self.assertEqual((admin["username"], admin["password"]), ("mike", "kaylee123"))
 
     def test_flask_entry_and_unsupported_project(self):
         with tempfile.TemporaryDirectory() as d:

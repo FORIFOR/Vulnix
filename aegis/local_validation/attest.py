@@ -190,3 +190,11 @@ def file_sha256(path: str | None) -> str | None:
     if not path:
         return None
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def fix_info(base: str, prefix: str, patch: str) -> dict:
+    """For a copy of the code with a proposed fix: the manifest of the original code and the patch text."""
+    import os
+    with open(os.path.expanduser(patch), encoding="utf-8", errors="replace") as f:
+        text = f.read(300000)
+    return {"base": source_manifest(os.path.expanduser(base), prefix), "patch": text}

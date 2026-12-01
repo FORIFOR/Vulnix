@@ -417,6 +417,9 @@ class AccountChecks(unittest.TestCase):
                     "properties": {"username": {"type": "string"}, "text": {"type": "string"}}}}}}}}}}
         ids = {c["id"]: c for c in autoplan.build_plan(spec, "http://127.0.0.1:1", {"subject", "other_org"})["checks"]}
         self.assertEqual(ids["account.privilege.roles"]["body"]["role"], "admin")  # the most privileged, not the default
+        with_admin = {c["id"]: c for c in autoplan.build_plan(spec, "http://127.0.0.1:1", {"subject", "other_org", "admin"})["checks"]}
+        # an administrator granting the privilege is the legitimate use a fix must keep
+        self.assertEqual(with_admin["account.privilege.roles"]["expect"], {"subject": "deny", "admin": "allow"})
         # a comment naming the subject is read back through the subject's own profile, never the shared list
         self.assertEqual(ids["account.update.comments.post"]["state"]["path"], "/profile")
 

@@ -2,6 +2,7 @@
 
 import { useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { RuntimeReport } from "@/lib/security-graph/graph";
+import { proveFixes, type Run as ProofRun } from "@/lib/runtime/fixProof";
 
 /** A finished runtime run, as the host recomputed it (verdicts never come from the isolated machine itself). */
 export type RuntimeRun = RuntimeReport & { unplanned?: { method: string; path: string; reason: string }[] };
@@ -118,6 +119,14 @@ function unverifiedReason(r: Result): string {
 }
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 const opKey = (m: string, p: string) => `${m} ${p}`;
+
+/** The hunks of a patch that change the file a finding's handler lives in. */
+function patchFor(patch: string | undefined, code: CodeLocation[]): string | null {
+  if (!patch || !code.length) return null;
+  const parts = patch.split(/^(?=--- a\/)/m);
+  const hit = parts.filter((p) => { const m = /^\+\+\+ b\/(\S+)$/m.exec(p); return !!m && code.some((c) => c.file === m[1] || c.file.endsWith("/" + m[1])); });
+  return hit.length ? hit.join("").split("\n").filter((l) => !l.startsWith("--- ") && !l.startsWith("+++ ")).join("\n").trim() : null;
+}
 
 // ---- small parts ----------------------------------------------------------------------------------------------------
 
@@ -343,13 +352,15 @@ function Evidence({ r }: { r: Result }) {
   );
 }
 
-function Finding({ r, before, locate, onReverify, reverifyBusy, reverifyNote, open, setOpen }: {
-  r: Result; before?: Result; locate?: (method: string, path: string) => CodeLocation[]; onReverify?: () => void; reverifyBusy?: boolean; reverifyNote?: string;
+function Finding({ r, before, locate, onReverify, reverifyBusy, reverifyNote, open, setOpen, patch }: {
+  r: Result; before?: Result; patch?: string; locate?: (method: string, path: string) => CodeLocation[]; onReverify?: () => void; reverifyBusy?: boolean; reverifyNote?: string;
   open: boolean; setOpen: (v: boolean) => void;
 }) {
   const attack = r.verdict === "exploited" || r.verdict === "unauthorized_success";
-  const fix = fixOf(r);
   const code = locate?.(r.method, r.path) ?? [];
+  const real = patchFor(patch, code);
+  const fix = real ? { ...fixOf(r), diff: real } : fixOf(r);
+  const fixed = !!real;
   const sev = severity(r);
   return (
     <li id={`finding-${r.id}`} className={cx("scroll-mt-6 rounded-xl border bg-white dark:bg-zinc-950", attack ? "border-zinc-200 dark:border-zinc-800" : "border-zinc-100 dark:border-zinc-900")}>
@@ -367,9 +378,9 @@ function Finding({ r, before, locate, onReverify, reverifyBusy, reverifyNote, op
           {code.length ? <ul className="flex flex-wrap gap-2">{code.slice(0, 4).map((c) => <li key={`${c.file}:${c.line}`}><code className="rounded-md bg-zinc-100 px-2 py-1 text-[13px] dark:bg-zinc-800">{c.file}:{c.line}</code></li>)}</ul>
             : <p className="text-[14px] text-zinc-500">静的解析でこのAPIの処理位置を特定できませんでした。</p>}</div>
         <div><h5 className="mb-2 text-[13px] font-medium text-zinc-500">実測の証拠</h5><Evidence r={r} /></div>
-        {attack && <div className="grid gap-4 lg:grid-cols-2">
+        {(attack || (fixed && before && before.verdict === "exploited")) && <div className="grid gap-4 lg:grid-cols-2">
           <div><h5 className="mb-2 text-[13px] font-medium text-zinc-500">修正方法</h5><p className="text-[15px] leading-relaxed text-zinc-800 dark:text-zinc-200">{fix.text}</p></div>
-          {fix.diff && <div><h5 className="mb-2 text-[13px] font-medium text-zinc-500">修正例（差分・フレームワークに合わせて読み替え）</h5>
+          {fix.diff && <div><h5 className="mb-2 text-[13px] font-medium text-zinc-500">{fixed ? "修正案（このアプリのコードへの差分・隔離環境のコピーに適用済み）" : "修正例（差分・フレームワークに合わせて読み替え）"}</h5>
             <pre className="overflow-x-auto rounded-lg bg-zinc-50 p-3 text-[13px] leading-relaxed dark:bg-zinc-900">{fix.diff.split("\n").map((l, i) =>
               <span key={i} className={cx("block", l.startsWith("+") ? "text-emerald-700 dark:text-emerald-300" : l.startsWith("-") ? "text-red-700 dark:text-red-300" : "")}>{l}</span>)}</pre></div>}
         </div>}
@@ -390,8 +401,9 @@ function Finding({ r, before, locate, onReverify, reverifyBusy, reverifyNote, op
  * coverage first, then the fixes to make, the attack paths, the flow of attempts, the permission matrix and every
  * finding with its evidence, code location, fix and re-verification.
  */
-export function RuntimeResults({ run, title, previous, locate, onReverify, reverifyBusy, reverifyNote }: {
-  run: RuntimeRun; title: string; previous?: { run: RuntimeRun; title: string } | null;
+export function RuntimeResults({ run, title, previous, locate, onReverify, reverifyBusy, reverifyNote, patch, fixInfo }: {
+  run: RuntimeRun; title: string; previous?: { run: RuntimeRun; title: string } | null; patch?: string;
+  fixInfo?: { repeat: RuntimeRun | null; approvedSource: string | null; originalUnchanged: boolean | null };
   locate?: (method: string, path: string) => CodeLocation[]; onReverify?: () => void; reverifyBusy?: boolean; reverifyNote?: string;
 }) {
   const [open, setOpen] = useState<Set<string>>(() => new Set());
@@ -507,13 +519,17 @@ export function RuntimeResults({ run, title, previous, locate, onReverify, rever
         <Matrix results={sorted} onPick={pick} />
       </Section>
 
+      {previous && patch && <Section title="修正の効果（同じ検証計画で再検証）" note={`${previous.title} → ${title}`}>
+        <FixEffect run={run} previous={previous.run} onPick={pick} info={fixInfo} />
+      </Section>}
+
       {previous && <Section title="修正前後・構成間の比較" note={`${previous.title} → ${title}`}>
         <Compare run={run} previous={previous.run} />
       </Section>}
 
       <Section title="検出結果" note={filter || flow ? `絞り込み中：${filter ? VERDICT[filter]?.label : ""}${flow ? ` ${flow.name}` : ""}` : "すべての検証項目。攻撃が成立したものを先頭に表示しています。"}
         aside={filter ? <button type="button" onClick={() => setFilter(null)} className="text-sm underline underline-offset-4">絞り込みを解除</button> : undefined}>
-        <ul className="space-y-2">{view.map((r) => <Finding key={r.id} r={r} before={before.get(r.id)} locate={locate} onReverify={onReverify} reverifyBusy={reverifyBusy} reverifyNote={reverifyNote}
+        <ul className="space-y-2">{view.map((r) => <Finding key={r.id} r={r} before={before.get(r.id)} locate={locate} onReverify={onReverify} reverifyBusy={reverifyBusy} reverifyNote={reverifyNote} patch={patch}
           open={open.has(r.id)} setOpen={(v) => setOpen((s) => { const n = new Set(s); if (v) n.add(r.id); else n.delete(r.id); return n; })} />)}</ul>
         {shown.length > view.length && <button type="button" onClick={() => setShowAll(true)} className="mt-4 text-sm font-medium underline underline-offset-4">すべて表示（ほか {shown.length - view.length}件）</button>}
       </Section>
@@ -534,6 +550,53 @@ function Compare({ run, previous }: { run: RuntimeRun; previous: RuntimeRun }) {
         <code className="min-w-0 basis-full break-all text-[14px] sm:basis-0 sm:flex-1">{r.method} {r.path}</code>
         <Chip v={before.get(r.id)!.verdict} /><span aria-hidden className="text-zinc-400">→</span><Chip v={r.verdict} /></li>)}</ul>
       {both.length > changed.length && <button type="button" onClick={() => setAll(!all)} className="text-sm underline underline-offset-4">{all ? "変わった項目だけ表示" : "すべて表示"}</button>}
+    </div>
+  );
+}
+
+/** Before and after a proposed fix, on the same checks. Every condition is measured or shown as unverified; a fix
+ * that only refuses everyone fails (the legitimate caller must still succeed). */
+function FixEffect({ run, previous, onPick, info }: { run: RuntimeRun; previous: RuntimeRun; onPick: (id: string) => void;
+  info?: { repeat: RuntimeRun | null; approvedSource: string | null; originalUnchanged: boolean | null } }) {
+  const proofs = proveFixes(previous as unknown as ProofRun, run as unknown as ProofRun, { repeat: (info?.repeat ?? null) as unknown as ProofRun | null,
+    originalUnchanged: info?.originalUnchanged ?? null, approvedSource: info?.approvedSource ?? null });
+  if (!proofs.length) return <p className="text-[15px] text-zinc-600 dark:text-zinc-300">修正前の実行で成立した攻撃はありませんでした。</p>;
+  const before = new Map(previous.results.map((r) => [r.id, r])), now = new Map(run.results.map((r) => [r.id, r]));
+  const n = { proven: proofs.filter((p) => p.outcome === "proven").length, failed: proofs.filter((p) => p.outcome === "failed").length };
+  const mark = { pass: "✓", fail: "✕", unverified: "—" } as const;
+  const state = (r: Result | undefined, which: "attack" | "legit") => {
+    if (!r) return "未実行";
+    const rs = Object.entries(r.roles ?? {}).filter(([, o]) => (which === "attack" ? o.expect === "deny" : o.expect === "allow"));
+    if (!rs.length) return which === "legit" ? "実測なし" : "—";
+    if (which === "attack") return rs.some(([, o]) => o.verdict === "exploited") ? "成功（攻撃成立）" : rs.every(([, o]) => o.verdict === "defended" || o.verdict === "unaffected") ? "拒否" : "判定できず";
+    return rs.every(([, o]) => o.verdict === "allowed") ? "成功" : "失敗";
+  };
+  return (
+    <div className="space-y-4">
+      <p className="text-[15px]">修正効果を実証 <strong className="tabular-nums">{n.proven}</strong> / {proofs.length}件 ・ 不合格 {n.failed}件 ・ 未確認 {proofs.length - n.proven - n.failed}件
+        <span className="block text-[13px] text-zinc-500">合格は、攻撃の阻止・正規操作の維持・他機能の維持・API互換・再現性・元のコードの保護・承認との一致をすべて実測で満たしたものだけです。</span></p>
+      <ul className="space-y-3">{proofs.map((p) => {
+        const b = before.get(p.id)!, a = now.get(p.id);
+        return <li key={p.id} className="rounded-xl border border-zinc-200 p-4 dark:border-zinc-800">
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={() => onPick(p.id)} className="min-w-0 flex-1 text-left text-[16px] font-medium text-zinc-900 hover:underline dark:text-zinc-50">{effectOf(b)}</button>
+            <span className={cx("rounded-full px-3 py-1 text-[13px] font-semibold", p.outcome === "proven" ? "bg-emerald-600 text-white" : p.outcome === "failed" ? "bg-red-600 text-white" : "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200")}>
+              {p.outcome === "proven" ? "修正効果を実証" : p.outcome === "failed" ? "不合格" : "未確認の条件あり"}</span>
+          </div>
+          <code className="mt-1 block break-all text-[13px] text-zinc-500">{p.method} {p.path}</code>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            {([["修正前", b], ["修正後", a]] as const).map(([label, r]) =>
+              <div key={label} className={cx("rounded-lg p-3", r?.verdict === "exploited" ? "bg-red-50 dark:bg-red-950/40" : r?.verdict === "defended" ? "bg-emerald-50 dark:bg-emerald-950/40" : "bg-zinc-50 dark:bg-zinc-900")}>
+                <div className="flex items-center justify-between gap-2"><span className="text-[13px] text-zinc-500">{label}</span>{r && <Chip v={r.verdict} />}</div>
+                <p className="mt-2 text-[15px]">不正な操作：{state(r, "attack")}</p><p className="text-[15px]">正規の操作：{state(r, "legit")}</p>
+              </div>)}
+          </div>
+          <ul className="mt-3 space-y-1.5">{p.conditions.map((c) => <li key={c.key} className="flex gap-2 text-[14px]">
+            <span aria-hidden className={cx("w-4 shrink-0 text-center font-semibold", c.state === "pass" ? "text-emerald-600" : c.state === "fail" ? "text-red-600" : "text-zinc-400")}>{mark[c.state]}</span>
+            <span><span className="font-medium">{c.label}</span><span className="sr-only">：{c.state === "pass" ? "合格" : c.state === "fail" ? "不合格" : "未確認"}</span>
+              <span className="text-zinc-500"> — {c.detail}</span></span></li>)}</ul>
+        </li>;
+      })}</ul>
     </div>
   );
 }
