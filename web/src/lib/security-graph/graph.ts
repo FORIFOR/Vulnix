@@ -14,7 +14,7 @@ export type CheckStatus = "action" | "review" | "static_ok" | "unverified" | "no
 /** What an isolated runtime check observed for one A2B item (synthetic data, loopback copy of the app). */
 export type RuntimeObservation = {
   verdict: "defended" | "exploited" | "unauthorized_success" | "review" | "unverified";
-  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; secret_seen?: boolean; state_changed?: boolean | null; verdict: string }>;
+  roles: Record<string, { expect: "allow" | "deny"; status: number | null; marker_seen: boolean; secret_seen?: boolean; same_as_missing?: boolean; state_changed?: boolean | null; verdict: string }>;
   checkId: string; planSha256: string; reportSha256: string; environment: string; finishedAt: string;
   /** the status the static analysis gave before the runtime result was applied */
   staticStatus: CheckStatus;

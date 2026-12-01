@@ -56,7 +56,8 @@ class Detect(unittest.TestCase):
 
     def test_factory_app_named_by_compose_with_poetry_and_env_database(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "pyproject.toml", '[tool.poetry.dependencies]\npython = "^3.10"\nfastapi = "^0.103"\nuvicorn = {extras = ["standard"], version = "^0.23"}\n')
+            write(d, "pyproject.toml", '[tool.poetry.dependencies]\npython = "^3.10"\nfastapi = "^0.103"\nuvicorn = {extras = ["standard"], version = "^0.23"}\n'
+                  'internal-lib = {git = "https://example.invalid/x.git"}\n')
             write(d, "poetry.lock", '[[package]]\nname = "fastapi"\nversion = "0.103.2"\n[[package]]\nname = "uvicorn"\nversion = "0.23.2"\n'
                   '[[package]]\nname = "pydantic"\nversion = "2.4.2"\ngroups = ["main"]\n[[package]]\nname = "pytest"\nversion = "8"\ngroups = ["dev"]\n'
                   '[[package]]\nname = "pywin32"\nversion = "1"\ngroups = ["main"]\nmarkers = "sys_platform == \\"win32\\""\n')
@@ -67,7 +68,7 @@ class Detect(unittest.TestCase):
             write(d, "app/alembic.ini", "")
             p = envbuild.detect(d)
         self.assertEqual((p["framework"], p["root"], p["deps_root"], p["entry"], p["python_minor"]), ("fastapi", "app", "", "main:app", 10))
-        # the indirect pin comes along; dev-only and Windows-only packages do not
+        # the indirect pin comes along; dev-only and Windows-only packages do not; git/path sources are never fetched by name
         self.assertEqual(p["dependencies"], ["fastapi==0.103.2", "uvicorn[standard]==0.23.2", "pydantic==2.4.2"])
         self.assertTrue(p["alembic"])
         env = envbuild.database_env(p["env_names"], "postgresql://vulnix:pw@127.0.0.1:5432/vx", "vulnix", "pw", "vx")

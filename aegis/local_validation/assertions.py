@@ -20,7 +20,7 @@ CHECK_SUCCEEDED = "unauthorized_success"
 
 def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, allow_proof: str = "marker",
                  state_changed: bool | None = None, secret_seen: bool = False, exposure: str | None = None,
-                 declared_auth: bool = False) -> str:
+                 declared_auth: bool = False, same_as_missing: bool = False) -> str:
     """state_changed: whether the test database record changed during this request (None: no probe).
     secret_seen: the subject's synthetic password (a secret no other caller may ever receive) was in the response.
     exposure "identity": the marker sits in the account's own identity data (its e-mail address). Who may see that
@@ -42,7 +42,13 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
         # read back through the application as that account
         if state_changed:
             return EXPLOITED
-        return DEFENDED if state_changed is False and status is not None and status < 500 else INCONCLUSIVE
+        # a validation rejection (400/422) says the value was malformed, not that the caller was refused
+        if state_changed is False and status is not None:
+            if role == "anonymous":
+                return DEFENDED if status < 500 and status not in (400, 422) else INCONCLUSIVE
+            # a signed-in caller: the field ignored (2xx, unchanged) or refused (403); 401/404/409... never reached the control
+            return DEFENDED if 200 <= status < 300 or status == 403 else INCONCLUSIVE
+        return INCONCLUSIVE
     if marker_seen or state_changed:
         return EXPLOITED
     if status is None:
@@ -56,6 +62,9 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
     if role != "anonymous" and status == 401:
         # the test credential was not accepted: nothing about authorization was observed
         return INCONCLUSIVE
+    if 200 <= status < 300 and same_as_missing and state_changed is None:
+        # the same answer as for a record that does not exist: nothing of the subject's record was returned
+        return DEFENDED
     if 200 <= status < 300 and allow_proof == "scope":
         # a list or profile the refused role may see in its own right: the subject's data was not in it
         return DEFENDED

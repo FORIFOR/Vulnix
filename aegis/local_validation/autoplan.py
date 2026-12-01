@@ -105,6 +105,10 @@ def operations(spec: dict) -> list[dict]:
 ACCOUNT_PARAM = re.compile(r"^(?:user(?:_?name|_?id)?|uid|email|login|account(?:_?id)?|member_?id)$", re.I)
 ACCOUNT_PATH = re.compile(r"/(?:users?|accounts?|members?|profiles?)(?:/|$)", re.I)
 ME_PATH = re.compile(r"/(?:users?/)?me/?$", re.I)
+# the caller's own account, read back as itself (who am I, my profile)
+SELF_PATH = re.compile(r"/(?:users?/)?(?:me|profile|whoami|account)/?$", re.I)
+IDENT_FIELD = re.compile(r"^(?:user_?name|login|e_?mail|user_?id|uid)$", re.I)
+ELEVATED = re.compile(r"admin|super|owner|root|staff|employee|manager|moderator|operator", re.I)
 IDENTITY = re.compile(r"^(?:email|e_?mail|username|user_?name|login)$", re.I)
 ACCOUNT_MARK = marker("account")
 # the subject's synthetic password: a secret no other caller may ever receive (plain text in a response is a leak)
@@ -157,6 +161,8 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", n
             return f"{mark}.{nonce}@example.com" if nonce else f"seed:mail.{mark}"
         if re.fullmatch(r"user_?name|login", low):
             return f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}" if nonce else f"seed:name.{mark}"
+        if re.search(r"phone|mobile|tel$", low):  # often unique per account, like the e-mail
+            return _phone(mark, nonce) if nonce else f"seed:phone.{mark}"
         if fmt == "date-time":
             return "2026-01-01T00:00:00Z"
         if fmt == "date":
@@ -173,6 +179,10 @@ def synth(spec: dict, schema: dict, mark: str, depth: int = 0, name: str = "", n
             return ("vx" + hashlib.sha256(mark.encode()).hexdigest())[:max(1, limit)]
         return mark
     return None
+
+
+def _phone(mark: str, nonce: str) -> str:
+    return "+8190" + str(int(hashlib.sha256((mark + nonce).encode()).hexdigest(), 16))[:8]
 
 
 def _seed_values(body: object) -> set[str]:
@@ -216,6 +226,15 @@ def families(ops: list[dict]) -> dict[str, dict]:
         if base in creates and not SIGNUP.search(base + "/") and not LOGIN.search(base + "/"):
             out.setdefault(base, {"create": creates[base], "param": m.group(2), "ops": []})["ops"].append(o)
     return out
+
+
+CHILD_MARK = marker("child-records")
+
+
+def _child_creators(ops: list[dict], item: str) -> list[dict]:
+    """POST routes that add a child record under one record (/x/{id}/tasks), not actions (/x/{id}/decks:generate)."""
+    return [o for o in ops if o["method"] == "POST" and len(o["params"]) == 1 and o["path"].startswith(item + "/")
+            and re.fullmatch(r"/[A-Za-z0-9_-]+/?", o["path"][len(item):]) and o["body"] is not None and o["content_type"] == "application/json"]
 
 
 def _name(path: str) -> str:
@@ -271,6 +290,75 @@ def _me_privilege(spec: dict) -> tuple[dict, str] | None:
     return None
 
 
+def _self_read(spec: dict, ops: list[dict], path: str) -> dict | None:
+    """The route that reads the caller's own account back: the same path, else a who-am-I / profile route."""
+    # only routes about the account itself: a shared list (comments, feedback) would show anyone's writes
+    same = next((x for x in ops if x["method"] == "GET" and x["path"] == path and not x["params"]
+                 and (SELF_PATH.search(path) or ACCOUNT_PATH.search(path))), None)
+    return same or next((x for x in ops if x["method"] == "GET" and not x["params"] and SELF_PATH.search(x["path"])), None)
+
+
+def _body_account_checks(spec: dict, ops: list[dict], o: dict, login, add, checks: list, has_subject: bool = True,
+                         enums: dict | None = None) -> str | None:
+    """A change whose body names the account (username/e-mail in the body, not the path):
+    - with a role / admin field: the subject must not raise its own privilege (read back as itself);
+    - otherwise: another account must not change the subject's account (read back as the subject).
+    Returns the reason when nothing could be planned."""
+    if o["body"] is None or o["content_type"] != "application/json":
+        return "使い捨てにできる記録がない変更要求"
+    schema = _deref(spec, o["body"])
+    props = schema.get("properties") or {}
+    ident = next((k for k in props if IDENT_FIELD.match(k)), None)
+    priv = next((k for k in props if PRIVILEGE.match(k)), None)
+    back = _self_read(spec, ops, o["path"])
+    if not ident or not back:
+        return "使い捨てにできる記録がない変更要求"
+    if SELF_PATH.search(o["path"]) and ident not in set(schema.get("required") or []):
+        # "my own account" with an optional e-mail/username field: the field is a new value, not who is changed
+        return "自分のアカウントの変更：本文の識別子は対象の指定ではない（任意項目）"
+    kind = "email" if "mail" in ident.lower() else "id" if re.search(r"id$", ident, re.I) else "username"
+    ref = f"seed:account.subject.{kind}"
+    required = set(schema.get("required") or [])
+    if priv:
+        if not login or not has_subject:
+            return "権限の変更：ログインAPIがなく、権限を読み戻せない"
+        sub = _deref(spec, props[priv])
+        # the values the API description allows, else the role names static analysis found in the code
+        values = [v for v in (sub.get("enum") or (enums or {}).get(priv.lower()) or []) if isinstance(v, str)]
+        # the most privileged name first (admin before staff/employee)
+        rank = ("admin", "super", "owner", "root", "manager", "moderator", "operator", "staff", "employee")
+        ranked = sorted((v for v in values if ELEVATED.search(v)), key=lambda v: next(i for i, w in enumerate(rank) if w in v.lower()))
+        value = True if sub.get("type") == "boolean" else (ranked[0] if ranked else None)
+        if value is None or not VALUE_OK.fullmatch(str(value)):
+            return "権限の変更：昇格後の値を仕様から特定できない"
+        lop, ukey, pkey = login
+        body = {k: synth(spec, props[k], marker(o["path"] + "#p"), 1, k) for k in required if k not in (ident, priv)}
+        body.update({ident: ref, priv: value})
+        checks.append({"id": f"account.privilege.{_name(o['path'])}", "source": None, "kind": "privilege_escalation", "method": o["method"],
+                       "path": o["path"], "params": {}, "marker": None, "allow_proof": "privilege", "disposable": True, "body": body,
+                       "state": {"login": lop["path"], "fields": {ukey: "seed:account.subject." + ("email" if "mail" in ukey.lower() else "username"),
+                                                                  pkey: SUBJECT_PASSWORD},
+                                 "form": lop["content_type"] != "application/json", "me": back["path"], "field": priv,
+                                 **({} if value is True else {"value": str(value)})},
+                       "expect": {"subject": "deny"}})
+        return None
+    text = next((k for k in props if k not in (ident,) and _text(_deref(spec, props[k])) and not CODE_LIKE.search(k)
+                 and not IDENT_FIELD.match(k) and "password" not in k.lower()), None)
+    if not text:
+        return "アカウントの変更：読み戻せる項目がない"
+    watch = marker(o["path"] + "#b")
+    body = {k: synth(spec, props[k], watch, 1, k) for k in required if k not in (ident, text)}
+    body.update({ident: ref, text: watch})
+    add(f"account.update.{_name(o['path'])}.{o['method'].lower()}", kind="object_ownership", method=o["method"], path=o["path"], params={},
+        marker=None, allow_proof="status", disposable=True, body=body,
+        state={"path": back["path"], "params": {}, "as": "subject", "watch": watch},
+        expect={"other_org": "deny", "anonymous": "deny", "subject": "allow"})
+    return None
+
+
+VALUE_OK = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
 def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = None, title: str = "") -> dict:
     hints = hints or {}
     ops = operations(spec)
@@ -322,6 +410,11 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
                 proof = mark if (not sub and has_text) else None
                 add(f"{name}.read" + (f".{_name(o['path'][len(item):])}" if sub else ""), kind="object_ownership", method="GET", path=o["path"],
                     params={p: f"seed:{name}.read"}, marker=proof, allow_proof="marker" if proof else "status", expect={"subject": "allow", **deny})
+                if sub and _child_creators(ops, item):
+                    # a sub-resource read that answers for another account proves nothing until it holds the subject's
+                    # data: child records with a marker are made under the subject's record, and the marker is looked for
+                    add(f"{name}.read.{_name(o['path'][len(item):])}.data", kind="object_ownership", method="GET", path=o["path"],
+                        params={p: f"seed:{name}.children"}, marker=CHILD_MARK, allow_proof="marker", expect={"subject": "allow", **deny})
             elif o["method"] in ("PATCH", "PUT", "DELETE") and not sub:
                 if not item_get:
                     gap(o, "記録を読み戻すAPIがなく、変更を観測できない")
@@ -336,8 +429,24 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
                     marker=None, allow_proof="status", disposable=True, body=body,
                     state={"path": item_get["path"], "params": {p: f"seed:{name}.{purpose}"}, "as": "subject", "watch": watch},
                     expect={**deny, "subject": "allow"})
+            elif o["method"] == "POST" and o in _child_creators(ops, item):
+                # writing into the subject's record (a message into its session): read back as the subject
+                tail = o["path"][len(item):]
+                back = next((x for x in f["ops"] if x["method"] == "GET" and x["path"] == o["path"]), None) or item_get
+                if not back:
+                    gap(o, "記録を読み戻すAPIがなく、変更を観測できない")
+                    continue
+                watch = marker(o["path"] + "#w")
+                body = synth(spec, o["body"], watch)
+                if not isinstance(body, dict) or watch not in json.dumps(body):
+                    gap(o, "書き込む内容に読み戻せる項目がない")
+                    continue
+                add(f"{name}.write.{_name(tail)}", kind="object_ownership", method="POST", path=o["path"], params={p: f"seed:{name}.write"},
+                    marker=None, allow_proof="status", disposable=True, body=body,
+                    state={"path": back["path"], "params": {p: f"seed:{name}.write"}, "as": "subject", "watch": watch},
+                    expect={**deny, "subject": "allow"})
             else:
-                gap(o, "下位リソースの変更は未対応")
+                gap(o, "下位リソースの操作（生成・実行などの動作）は未対応" if ":" in o["path"] else "下位リソースの変更は未対応")
         lst = next((o for o in ops if o["method"] == "GET" and o["path"].rstrip("/") == base.rstrip("/") and not o["params"]), None)
         if lst and has_text:
             covered.add(("GET", lst["path"]))
@@ -412,10 +521,21 @@ def build_plan(spec: dict, target: str, roles: set[str], hints: dict | None = No
             gap(o, "登録・ログイン：試験用アカウントの作成に使用")
             continue
         if o["params"]:
+            # a route elsewhere that takes the id of a record kind this plan already makes (session_id ...): reads only
+            names = [f["param"] for f in fam.values()]
+            by_param = {f["param"]: b for b, f in fam.items() if names.count(f["param"]) == 1 and f["param"].lower() != "id"}
+            if o["method"] == "GET" and len(o["params"]) == 1 and o["params"][0] in by_param and not ADMINISH.search(o["path"]):
+                b = by_param[o["params"][0]]
+                add(f"{_name(b)}.read.via.{_name(o['path'])}", kind="object_ownership", method="GET", path=o["path"],
+                    params={o["params"][0]: f"seed:{_name(b)}.read"}, marker=None, allow_proof="status", expect={"subject": "allow", **deny},
+                    source=h.get("source"))
+                continue
             gap(o, "このパラメーターの合成データを作るAPIがない")
             continue
         if o["method"] != "GET":
-            gap(o, "使い捨てにできる記録がない変更要求")
+            planned = _body_account_checks(spec, ops, o, login, add, checks, "subject" in roles, hints.get("_enums"))
+            if planned:
+                gap(o, planned)
             continue
         cid = "auth." + _name(o["path"])
         if ACCOUNT_PATH.search(o["path"]) and not ME_PATH.search(o["path"]):
@@ -688,7 +808,10 @@ def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict, nonce: str
     for c in plan["checks"]:
         for ref in _seed_values(c.get("body")):
             kind, mark = ref.split(".", 1)
-            refs[ref] = f"{mark}.{nonce}@example.com" if kind == "mail" else f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}"
+            if kind not in ("mail", "name", "phone"):  # account.* and record ids come from the run itself, never made up
+                continue
+            refs[ref] = (f"{mark}.{nonce}@example.com" if kind == "mail" else _phone(mark, nonce) if kind == "phone"
+                         else f"vx{nonce}{hashlib.sha256(mark.encode()).hexdigest()[:6]}")
     for ref in wanted:
         if ref in refs:
             continue
@@ -723,6 +846,15 @@ def seed(spec: dict, target: str, tokens: dict[str, str], plan: dict, nonce: str
         rid = (_id_of(resp, headers, f["param"]) if ok else None) or (body[f["param"]] if ok and natural else None)
         if rid:
             refs[ref] = str(rid)
+            if purpose == "children":  # marked child records under the subject's record, through the app's own routes
+                item = f"{base}/{{{f['param']}}}"
+                made = 0
+                for c in _child_creators(operations(spec), item)[:10]:
+                    cbody = synth(spec, c["body"], CHILD_MARK, nonce=nonce + "c")
+                    st, _, _ = _call(target + c["path"].replace("{" + f["param"] + "}", str(rid)), "POST", cbody, tokens["subject"])
+                    made += bool(st and 200 <= st < 300)
+                if not made:
+                    failures.append({"ref": ref, "reason": "no child record could be created under it"})
         else:
             failures.append({"ref": ref, "reason": f"create returned {status}"})
     return {"refs": refs, "failures": failures}

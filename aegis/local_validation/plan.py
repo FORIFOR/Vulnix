@@ -149,13 +149,15 @@ def validate(raw: dict) -> dict:
                 lp, me, fields = str(state.get("login", "")), state.get("me"), state.get("fields")
                 bad = ("me" in state and me is None) or (not lp.startswith("/") or "://" in lp or ".." in lp or PARAM.search(lp) or not isinstance(fields, dict)
                        or not 1 <= len(fields) <= 6 or any(not FIELD.match(str(k)) or not VALUE.fullmatch(str(v)) for k, v in fields.items())
-                       or set(state) - {"login", "fields", "form", "me", "field"}
+                       or set(state) - {"login", "fields", "form", "me", "field", "value"}
+                       or ("value" in state and ("field" not in state or not VALUE.fullmatch(str(state["value"]))))
                        or (me is not None and (not str(me).startswith("/") or "://" in str(me) or ".." in str(me) or PARAM.search(str(me))))
                        or (("me" in state) != ("field" in state)) or ("field" in state and not FIELD.match(str(state["field"]))))
                 if bad:
                     raise PlanError(f"check {cid}: state logs in through a target path with synthetic credentials")
                 state = {"login": lp, "fields": {str(k): str(v) for k, v in fields.items()}, "form": bool(state.get("form")),
-                         **({"me": str(me), "field": str(state["field"])} if me is not None else {})}
+                         **({"me": str(me), "field": str(state["field"])} if me is not None else {}),
+                         **({"value": str(state["value"])} if "value" in state else {})}
             else:
                 if set(state) - {"probe", "probe_auth"}:
                     raise PlanError(f"check {cid}: unknown state fields")

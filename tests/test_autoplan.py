@@ -359,6 +359,56 @@ class AccountChecks(unittest.TestCase):
         self.assertEqual(rv("deny", "other_org", 200, False, "marker", None, True, "identity", False), assertions.EXPLOITED)
         self.assertEqual(rv("deny", "anonymous", 200, False, "privilege", None), assertions.INCONCLUSIVE)  # unreadable is not safe
 
+    def test_body_named_account_changes(self):
+        base = {"/login": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+                    "type": "object", "properties": {"username": {"type": "string"}, "password": {"type": "string"}}}}}}}},
+                "/profile": {"get": {}}}
+        def plan(required):
+            spec = {"paths": {**base, "/profile": {"get": {}, "put": {"requestBody": {"content": {"application/json": {"schema": {
+                "type": "object", "properties": {"username": {"type": "string"}, "first_name": {"type": "string"}}, "required": required}}}}}},
+                "/users/update_role": {"put": {"requestBody": {"content": {"application/json": {"schema": {
+                    "type": "object", "properties": {"username": {"type": "string"}, "role": {"type": "string"}}, "required": ["username", "role"]}}}}}}}}
+            return {c["id"]: c for c in autoplan.build_plan(spec, "http://127.0.0.1:1", {"subject", "other_org"}, {"_enums": {"role": ["Customer", "Employee"]}})["checks"]}
+        ids = plan(["username"])  # the body names the account to change: another account must not change the subject's
+        self.assertEqual(ids["account.update.profile.put"]["body"]["username"], "seed:account.subject.username")
+        self.assertEqual(ids["account.privilege.users.update_role"]["state"]["value"], "Employee")  # a role name from the code
+        self.assertNotIn("account.update.profile.put", plan([]))  # an optional e-mail/username on "my profile" is a new value
+
+    def test_child_records_and_routes_taking_a_known_record_id(self):
+        body = {"requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"title": {"type": "string"}}}}}}}
+        spec = {"paths": {"/x": {"post": body}, "/x/{x_id}": {"get": {}}, "/x/{x_id}/items": {"get": {}, "post": body},
+                          "/x/{x_id}/run:go": {"post": body}, "/reports/{x_id}": {"get": {}}}}
+        ids = {c["id"]: c for c in autoplan.build_plan(spec, "http://127.0.0.1:1", {"subject", "other_org"})["checks"]}
+        self.assertEqual(ids["x.read.items.data"]["marker"], autoplan.CHILD_MARK)  # the subject's own child data, looked for
+        self.assertEqual(ids["x.write.items"]["state"]["path"], "/x/{x_id}/items")  # writing into the subject's record
+        self.assertEqual(ids["x.read.via.reports.x_id"]["params"], {"x_id": "seed:x.read"})
+        self.assertNotIn("x.write.run_go", ids)  # actions (":generate") are not child records
+
+    def test_review_fixes_privilege_and_shared_lists(self):
+        rv = assertions.role_verdict
+        # a signed-in caller whose request never reached the control (404, 401, 409) is not a defence
+        for st in (401, 404, 409):
+            self.assertEqual(rv("deny", "subject", st, False, "privilege", False), assertions.INCONCLUSIVE, st)
+        self.assertEqual(rv("deny", "subject", 403, False, "privilege", False), assertions.DEFENDED)
+        self.assertEqual(rv("deny", "subject", 200, False, "privilege", False), assertions.DEFENDED)  # field ignored
+        body = {"requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["username", "role"],
+                "properties": {"username": {"type": "string"}, "role": {"type": "string", "enum": ["employee", "manager", "admin"]}}}}}}}
+        spec = {"paths": {"/login": {"post": {"requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {
+                    "username": {"type": "string"}, "password": {"type": "string"}}}}}}}}, "/profile": {"get": {}}, "/roles": {"put": body},
+                "/comments": {"get": {}, "post": {"requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["username"],
+                    "properties": {"username": {"type": "string"}, "text": {"type": "string"}}}}}}}}}}
+        ids = {c["id"]: c for c in autoplan.build_plan(spec, "http://127.0.0.1:1", {"subject", "other_org"})["checks"]}
+        self.assertEqual(ids["account.privilege.roles"]["body"]["role"], "admin")  # the most privileged, not the default
+        # a comment naming the subject is read back through the subject's own profile, never the shared list
+        self.assertEqual(ids["account.update.comments.post"]["state"]["path"], "/profile")
+
+    def test_same_answer_as_for_a_missing_record_is_a_refusal(self):
+        rv = assertions.role_verdict
+        self.assertEqual(rv("deny", "other_org", 200, False, "status", None, False, None, False, True), assertions.DEFENDED)
+        self.assertEqual(rv("deny", "other_org", 200, False, "status", None, False, None, False, False), assertions.SUCCEEDED)
+        self.assertEqual(rv("deny", "other_org", 200, True, "status", None, False, None, False, True), assertions.EXPLOITED)  # data wins
+        self.assertEqual(rv("deny", "other_org", 200, False, "status", True, False, None, False, True), assertions.EXPLOITED)  # a change too
+
     def test_privilege_checks_need_a_read_back(self):
         raw = {"version": 1, "target": "http://127.0.0.1:1", "roles": {"anonymous": None},
                "checks": [{"id": "p", "kind": "privilege_escalation", "method": "POST", "path": "/signup", "disposable": True,
@@ -382,6 +432,12 @@ class AccountChecks(unittest.TestCase):
                                                    "email": {"type": "string"}, "color": {"type": "string"}}}
         body = autoplan.synth({}, schema, autoplan.marker("a"), nonce="n")
         self.assertEqual(set(body), {"username", "password", "email"})  # no made-up colour
+
+    def test_account_references_in_bodies_are_never_made_up(self):
+        plan = {"checks": [{"params": {}, "state": None, "body": {"username": "seed:account.subject.username", "email": "seed:mail.x"}}]}
+        seeded = autoplan.seed({"paths": {}}, "http://127.0.0.1:1", {}, plan, "n1", {"subject": {"username": "real-user"}})
+        self.assertEqual(seeded["refs"]["account.subject.username"], "real-user")
+        self.assertTrue(seeded["refs"]["mail.x"].endswith("@example.com"))
 
     def test_validation_errors_repair_the_record_body(self):
         schema = {"type": "object", "properties": {"kind": {"type": "string"}, "color": {"type": "string"}, "title": {"type": "string"}}}

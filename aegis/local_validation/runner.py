@@ -147,6 +147,10 @@ def _login_probe(opener, state: dict, timeout: float, target: str) -> str:
         found, value = False, None
     if not found:
         return "unreadable"
+    if "value" in state:  # a named role (e.g. "Employee"): granted when the account now holds exactly that role
+        if isinstance(value, (str, int, bool)) and str(value).lower() == state["value"].lower():
+            return "granted"
+        return _privilege(value)  # another value: known basic roles are not granted; anything else unreadable
     return _privilege(value)
 
 
@@ -241,11 +245,13 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
             # a privilege check's account does not exist before the request: only the state after it is read
-            before = None if privilege else _probe(opener, check.get("state"), timeout, plan["target"], tokens)
+            before = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
             status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
             after = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
             if privilege:
-                probe_failed = after in ("unreadable", "unreachable")
+                # the account may not exist yet (sign-up: "unreadable" before); one that already held the privilege
+                # proves nothing
+                probe_failed = after in ("unreadable", "unreachable") or before == "granted" or before == "unreachable"
                 changed = None if probe_failed else after == "granted"
             elif check.get("state") and "login" in check["state"]:
                 # a takeover is only the new password starting to log in; a rate limit, lock-out or error observes nothing
@@ -257,12 +263,24 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
                 changed = None if before is None or probe_failed else before != after
             seen = bool(check["marker"]) and check["marker"].encode() in body
             secret = bool(check.get("secret")) and expect == "deny" and check["secret"].encode() in body
+            # a refused caller's success that is byte-for-byte what it gets for a record that does not exist shows
+            # nothing of the subject's record (an "empty list for unknown ids" design), measured, not assumed
+            # only when the subject's own reply differs from it (otherwise the record shows nothing to leak either)
+            missing_same, ghost_sha = None, None
+            own = next((v.get("body_sha256") for v in roles.values() if v.get("expect") == "allow" and v.get("verdict") == assertions.ALLOWED), None)
+            if expect == "deny" and reads and check["method"] == "GET" and check["params"] and status is not None and 200 <= status < 300 \
+                    and not seen and not secret and own:
+                ghost = {**check, "params": {k: "vx0missing0" + hashlib.sha256(k.encode()).hexdigest()[:8] for k in check["params"]}}
+                gs, gbody, _ = _request(opener, plan["target"], ghost, tokens.get(role), timeout)
+                ghost_sha = hashlib.sha256(gbody).hexdigest()
+                missing_same = gs == status and gbody == body and ghost_sha != own
             roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed, "bytes": len(body),
+                           **({"same_as_missing": missing_same, "missing_sha256": ghost_sha} if missing_same is not None else {}),
                            "body_sha256": hashlib.sha256(body).hexdigest(), "seconds": round(seconds, 3),
                            # a change whose effect on the test database could not be read proves nothing either way
                            "verdict": (assertions.BASELINE_FAILED if expect == "allow" else assertions.INCONCLUSIVE) if probe_failed and not (seen or secret)
                            else assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed, secret,
-                                                        check.get("exposure"), check.get("declared_auth", False))}
+                                                        check.get("exposure"), check.get("declared_auth", False), bool(missing_same))}
         verdict = assertions.check_verdict({r: v["verdict"] for r, v in roles.items()})
         # a defence can only be confirmed in an environment confirmed as isolated
         if verdict == assertions.CHECK_DEFENDED and not isolated:

@@ -91,6 +91,28 @@ def _settings(root: Path) -> list[dict]:
     return out
 
 
+def role_enums(root: Path) -> dict:
+    """Static analysis for the plan: the values of role-like enumerations in the code (class UserRole(Enum): ...),
+    keyed by "role", for APIs whose description leaves a role field as free text."""
+    out: dict[str, list[str]] = {}
+    for f in sorted(_py_files(root)):  # sorted: the same plan on every machine
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tree = ast.parse(f.read_text(errors="replace"))
+        except SyntaxError:
+            continue
+        for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+            if not re.search(r"role|permission|level", cls.name, re.I) or not any("Enum" in ast.unparse(b) for b in cls.bases):
+                continue
+            vals = [st.value.value for st in cls.body if isinstance(st, ast.Assign) and isinstance(st.value, ast.Constant)
+                    and isinstance(st.value.value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", st.value.value)]
+            if vals:
+                out.setdefault("role", [])
+                out["role"] += [v for v in vals if v not in out["role"]][:20]
+    return out
+
+
 def detect(source: str) -> dict:
     top = Path(source).expanduser().resolve()
     found = []
@@ -142,9 +164,13 @@ def detect(source: str) -> dict:
                 lock = tomllib.loads((deps_root / "poetry.lock").read_text()).get("package", [])
                 for pkg in lock:
                     locked[str(pkg.get("name", "")).lower().replace("_", "-")] = pkg.get("version")
+            skipped = []
             for name, spec in poetry.items():
                 if name.lower() == "python":
                     requires = spec if isinstance(spec, str) else (spec or {}).get("version")
+                    continue
+                if isinstance(spec, dict) and set(spec) & {"git", "path", "url", "source", "file"}:
+                    skipped.append(name)  # never fetched by name from the public index (dependency confusion)
                     continue
                 extras = spec.get("extras") if isinstance(spec, dict) else None
                 v = locked.get(name.lower().replace("_", "-"))
@@ -153,8 +179,13 @@ def detect(source: str) -> dict:
             for pkg in lock:
                 n, v = str(pkg.get("name", "")).lower().replace("_", "-"), pkg.get("version")
                 main = "main" in (pkg.get("groups") or []) or pkg.get("category") == "main" or ("groups" not in pkg and "category" not in pkg)
+                if pkg.get("source"):
+                    skipped.append(n)
+                    continue
                 if n and v and n not in direct and main and not re.search(r"win32|darwin|cygwin", str(pkg.get("markers", ""))):
                     deps.append(f"{n}=={v}")
+            skipped_names = {x.lower().replace("_", "-") for x in skipped}
+            deps = [d for d in deps if d.split("[")[0].split("=")[0].lower().replace("_", "-") not in skipped_names]
     requirements = (deps_root / "requirements.txt").exists()
     if not deps and not requirements:
         raise BuildError("依存関係の定義（requirements.txt・pyproject.toml）が見つかりません")
@@ -170,7 +201,7 @@ def detect(source: str) -> dict:
         minor = int(m.group(1)) if m else None
     frontend = sorted(str(p.parent.relative_to(top)) for p in top.rglob("package.json") if "node_modules" not in p.parts)[:5]
     return {"framework": kind, "root": str(root.relative_to(top)) if root != top else "", "entry": f"{_module(entry, root)}:{var}",
-            "deps_root": str(deps_root.relative_to(top)) if deps_root != top else "",
+            "deps_root": str(deps_root.relative_to(top)) if deps_root != top else "", "enums": role_enums(root),
             "requirements": requirements, "dependencies": deps, "python_minor": minor, "database": db,
             "settings": _settings(root), "env_names": sorted(set(re.findall(r"os\.(?:environ\.get|getenv)\(\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]", code))
                                                              | set(re.findall(r"os\.environ\[\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]\s*\]", code))),
@@ -416,6 +447,7 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
            "alembic": prof["alembic"], "prestart": prof["prestart"], "source_prefix": prefix + (prof["root"] + "/" if prof["root"] else ""),
            **({"firebase": {"project": FIREBASE_PROJECT, "admin_uid": FIREBASE_ADMIN_UID, "rules": prof.get("rules")}} if prof["database"] == "firebase" else {})}
     write_remote(vm, f"{base}/dyn/app.json", json.dumps(app))
+    write_remote(vm, f"{base}/dyn/hints.json", json.dumps({"_enums": prof.get("enums") or {}}))
     if admin:
         write_remote(vm, f"{base}/dyn/admin.json", json.dumps(admin))
     # --- isolate and prepare ---------------------------------------------------------------------------------------

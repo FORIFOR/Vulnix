@@ -18,7 +18,7 @@ const ORDER = ["exploited", "unauthorized_success", "review", "defended", "unver
 const ROLE: Record<string, string> = { subject: "本人", other_org: "他人のアカウント", same_org: "同じ組織の別アカウント", anonymous: "未ログイン", admin: "管理者", member: "メンバー" };
 const KIND: Record<string, string> = { object_ownership: "他人のデータ（所有者の確認）", authentication: "ログインの確認", function_level: "管理機能の権限",
   information_exposure: "一覧・応答からの漏えい", tenant_isolation: "組織の分離", account_takeover: "アカウントの乗っ取り（パスワード変更）",
-  privilege_escalation: "権限の昇格（登録時の権限指定）" };
+  privilege_escalation: "権限の昇格" };
 const ROLE_RESULT: Record<string, string> = { allowed: "許可（正常）", defended: "拒否（防御）", exploited: "データ取得・改変", succeeded: "要求が成功",
   review: "要確認", inconclusive: "判定不能", baseline_failed: "本人でも失敗" };
 const FIX: Record<string, string> = {
@@ -28,7 +28,7 @@ const FIX: Record<string, string> = {
   function_level: "管理者ロールの確認を画面ではなく API 側で行い、一般の利用者には 403 を返します。",
   tenant_isolation: "検索条件に組織 ID を必ず含め、他の組織の記録には 404 を返します。",
   account_takeover: "パスワード変更では、対象のアカウントをURLの値ではなくログイン中の利用者から決め、現在のパスワードの再入力を求めます。他人のアカウントには 403 を返します。",
-  privilege_escalation: "登録・更新の入力から権限の項目（admin、role など）を受け付けないよう、受け取る項目を許可リストで限定します。権限の付与は管理者用の別の処理に分けます。",
+  privilege_escalation: "利用者が送る入力から権限の項目（admin、role など）を受け付けないよう、受け取る項目を許可リストで限定します。権限の変更は管理者だけが行える別の処理に分け、API側で呼び出し元の権限を確認します。",
 };
 const SECRET_FIX = "応答からパスワード（ハッシュ値も含む）を除き、デバッグ用のエンドポイントは本番の構成で無効にします。パスワードは平文で保存せず、bcrypt などで保存します。";
 
@@ -37,7 +37,9 @@ function effectOf(r: Result): string {
   const denied = Object.values(r.roles ?? {}).filter((o) => o.expect === "deny");
   if (denied.some((o) => o.secret_seen)) return "本人のパスワードを平文で取得できた";
   if (r.kind === "account_takeover" && denied.some((o) => o.state_changed)) return "本人のパスワードを書き換え、新しいパスワードでログインできた";
-  if (r.kind === "privilege_escalation" && denied.some((o) => o.state_changed)) return "登録時に自分へ管理者権限を付与できた";
+  if (r.kind === "privilege_escalation" && denied.some((o) => o.state_changed))
+    return r.id.endsWith(".signup") ? "登録時に自分へ管理者権限を付与できた" : "自分の権限を引き上げられた（読み戻しで確認）";
+  if (r.id.startsWith("account.update") && denied.some((o) => o.state_changed)) return "本人のアカウント情報を書き換えられた";
   if (denied.some((o) => o.state_changed)) return "本人の記録を変更・削除できた";
   if (denied.some((o) => o.marker_seen)) return "本人の合成データを取得できた";
   return "拒否されるべき要求が成功した";
@@ -124,7 +126,7 @@ function Evidence({ r }: { r: Result }) {
           <th className="pr-2 font-normal">応答</th><th className="pr-2 font-normal">合成データ</th><th className="pr-2 font-normal">パスワード</th><th className="pr-2 font-normal">状態の変化</th><th className="font-normal">判定</th></tr></thead>
         <tbody>{roles.map(([role, o]) => <tr key={role} className="border-t border-zinc-100 dark:border-zinc-800">
           <td className="py-1 pr-2">{ROLE[role] ?? role}</td><td className="pr-2">{o.expect === "allow" ? "許可" : "拒否"}</td>
-          <td className="pr-2 font-mono">{o.status ?? "—"}</td><td className="pr-2">{o.marker_seen ? "含まれていた" : "なし"}</td>
+          <td className="pr-2 font-mono">{o.status ?? "—"}</td><td className="pr-2">{o.marker_seen ? "含まれていた" : o.same_as_missing ? "なし（存在しないIDと同じ応答）" : "なし"}</td>
           <td className={`pr-2 ${o.secret_seen ? "font-medium text-red-700 dark:text-red-300" : ""}`}>{o.secret_seen ? "平文で含まれていた" : "—"}</td>
           <td className="pr-2">{o.state_changed === true ? "変わった" : o.state_changed === false ? "変わらない" : "—"}</td>
           <td className={o.verdict === "exploited" || o.verdict === "succeeded" ? "font-medium text-red-700 dark:text-red-300" : ""}>{ROLE_RESULT[o.verdict] ?? o.verdict}</td></tr>)}</tbody>
@@ -205,7 +207,7 @@ function AttackGraph({ attacks }: { attacks: Result[] }) {
     edges.push({ a: [1, req], b: [2, eff], red }, { a: [2, eff], b: [3, tgt], red });
   }
   const W = 760, rowH = 46, H = Math.max(...cols.map((c) => c.length)) * rowH + 30;
-  const colX = [10, 160, 420, 640], boxW = [120, 230, 190, 110];
+  const colX = [10, 150, 400, 618], boxW = [120, 230, 196, 132];
   const y = (i: number, v: string) => 30 + cols[i].indexOf(v) * rowH + (H - 30 - cols[i].length * rowH) / 2;
   const seen = new Set<string>();
   return (

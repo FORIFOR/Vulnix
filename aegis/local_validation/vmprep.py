@@ -237,6 +237,8 @@ def prepare(slot: str) -> dict:
         raise SystemExit("the application serves no API description (OpenAPI) at the usual paths")
     inits = init_endpoints(target, spec, dyn)
     args = ["--target", target, "--out-dir", str(dyn), "--openapi", where, "--title", f"{slot} (isolated copy) A2B"]
+    if (dyn / "hints.json").exists():  # what static analysis found in the code (role names)
+        args += ["--hints", str(dyn / "hints.json")]
     if app.get("firebase"):
         fb = app["firebase"]
         args += ["--firebase-auth", "127.0.0.1:9099", "--project", fb["project"], "--admin-uid", fb["admin_uid"]]

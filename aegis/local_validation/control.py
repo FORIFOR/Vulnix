@@ -355,10 +355,16 @@ class RuntimeValidationControl:
                 status = o.get("status") if isinstance(o.get("status"), int) else None
                 seen, changed = o.get("marker_seen") is True, o.get("state_changed") if o.get("state_changed") in (True, False) else None
                 secret = o.get("secret_seen") is True and bool(c.get("secret")) and expect == "deny"
-                v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed, secret, c.get("exposure"), c.get("declared_auth", False))
+                own = next(((r.get("roles") or {}).get(k) or {} for k, e in c["expect"].items() if e == "allow"), {})
+                ghost = (o.get("same_as_missing") is True and c["method"] == "GET" and expect == "deny" and bool(c["params"])
+                         and status is not None and 200 <= status < 300 and isinstance(o.get("missing_sha256"), str)
+                         and o.get("missing_sha256") == o.get("body_sha256") and own.get("body_sha256") not in (None, o.get("missing_sha256")))
+                v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed, secret, c.get("exposure"),
+                                            c.get("declared_auth", False), ghost)
                 if c.get("state") and changed is None and not (seen or secret):  # the database effect was not observed
                     v = assertions.BASELINE_FAILED if expect == "allow" else (assertions.INCONCLUSIVE if v == assertions.DEFENDED else v)
-                roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed, "verdict": v}
+                roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed,
+                               **({"same_as_missing": True} if ghost else {}), "verdict": v}
             verdict = assertions.check_verdict({k: v["verdict"] for k, v in roles.items()})
             if verdict == assertions.CHECK_DEFENDED and not isolated:
                 verdict = assertions.CHECK_UNVERIFIED
