@@ -254,3 +254,23 @@ class StateIsolation(unittest.TestCase):
             c.close()
             self.assertFalse(vmprep.restore_snapshot(app, Path(d), "missing"))
             self.assertFalse(vmprep.snapshots_supported({"database": "firebase", "env": {}}))
+
+    def test_a_sqlite_file_named_in_the_code_is_found_only_inside_the_copy(self):
+        from aegis.local_validation import vmprep
+        with tempfile.TemporaryDirectory() as d:
+            app = Path(d, "app"); app.mkdir(); Path(app, "database").mkdir()
+            Path(app, "config.py").write_text("URI = 'sqlite:///' + os.path.join(root, 'database/database.db')\n")
+            self.assertIsNone(vmprep.discover_sqlite(app))  # not created yet: unknown, never guessed
+            Path(app, "database", "database.db").write_bytes(b"SQLite format 3\x00" + b"\0" * 100)
+            self.assertEqual(vmprep.discover_sqlite(app), Path(app, "database", "database.db").resolve())
+            Path(app, "other.py").write_text("DB = 'sqlite:///' + 'cache.sqlite'\n")
+            Path(app, "cache.sqlite").write_bytes(b"SQLite format 3\x00")
+            self.assertIsNone(vmprep.discover_sqlite(app))  # two candidates: not certain which is the app's database
+            Path(app, "cache.sqlite").unlink()
+            Path(app, "database", "database.db").unlink()
+            outside = Path(d, "outside.db"); outside.write_bytes(b"SQLite format 3\x00")
+            Path(app, "database", "database.db").symlink_to(outside)
+            self.assertIsNone(vmprep.discover_sqlite(app))  # a link out of the isolated copy is never used
+            Path(app, "database", "database.db").unlink()
+            Path(app, "database", "database.db").write_text("not a database")
+            self.assertIsNone(vmprep.discover_sqlite(app))

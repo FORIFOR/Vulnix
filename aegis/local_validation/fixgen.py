@@ -44,7 +44,104 @@ def locate(source: Path, method: str, path: str) -> tuple[Path, int] | None:
         m = pat.search(text)
         if m:
             return f, text[:m.start()].count("\n") + 1
+    return _locate_operation(source, method, path)
+
+
+SKIP_DIRS = ("tests", "test", "node_modules", ".venv", "venv")
+
+
+def _locate_operation(source: Path, method: str, path: str) -> tuple[Path, int] | None:
+    """Routes declared in an OpenAPI description (connexion style): the operationId "package.module.function" names
+    the handler. Read from the project's own description files; the module is a file of the project."""
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover - without a YAML reader only JSON descriptions are read
+        yaml = None
+    for f in sorted([*source.rglob("*.yml"), *source.rglob("*.yaml"), *source.rglob("*.json")]):
+        rel = f.relative_to(source).parts
+        if any(part in SKIP_DIRS or part.startswith(".") for part in rel) or f.stat().st_size > 2_000_000:
+            continue
+        try:
+            text = f.read_text(errors="replace")
+            if "operationId" not in text:
+                continue
+            spec = json.loads(text) if f.suffix == ".json" else (yaml.safe_load(text) if yaml else None)
+        except (OSError, ValueError, Exception):  # noqa: BLE001 - a file that is not a readable description is skipped
+            continue
+        op = ((spec or {}).get("paths") or {}).get(path, {}) if isinstance(spec, dict) else {}
+        op = op.get(method.lower()) if isinstance(op, dict) else None
+        oid = op.get("operationId") if isinstance(op, dict) else None
+        if not isinstance(oid, str) or not re.fullmatch(r"[A-Za-z_][\w.]*\.[A-Za-z_]\w*", oid):
+            continue
+        module, func = oid.rsplit(".", 1)
+        for base in (source, f.parent):
+            mod = base.joinpath(*module.split(".")).with_suffix(".py")
+            try:
+                mod.resolve().relative_to(source.resolve())
+            except ValueError:
+                continue
+            if mod.is_file():
+                try:
+                    tree = ast.parse(mod.read_text(errors="replace"))
+                except SyntaxError:
+                    continue
+                for n in tree.body:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func:
+                        return mod, n.lineno
     return None
+
+
+def handler_span(text: str, line: int) -> tuple[int, int, str] | None:
+    """(first line incl. decorators, last line, name) of the top-level or class-level function at this line."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = min([n.lineno, *(d.lineno for d in n.decorator_list)])
+            if start <= line <= n.end_lineno:
+                return start, n.end_lineno, n.name
+    return None
+
+
+def handler_source(text: str, span: tuple[int, int, str]) -> str:
+    return "".join(text.splitlines(True)[span[0] - 1:span[1]])
+
+
+def splice(original: str, answer: str, span: tuple[int, int, str]) -> str | None:
+    """The file with only this handler replaced by the model's version (and the imports it added): the model writes one
+    function, not the whole file, so less is generated and nothing else can change by accident."""
+    m = re.search(r"```(?:python)?\n(.*?)```", answer, re.S)
+    code = m.group(1) if m else ""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == span[2]]
+    if len(funcs) != 1:
+        return None
+    fn = funcs[0]
+    lines = code.splitlines(True)
+    start = min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
+    body = "".join(lines[start - 1:fn.end_lineno])
+    indent = re.match(r"[ \t]*", original.splitlines()[span[0] - 1]).group(0)
+    import textwrap
+    body = textwrap.indent(textwrap.dedent(body), indent)  # a method keeps its class indentation
+    if not body.endswith("\n"):
+        body += "\n"
+    have = set(original.splitlines())
+    new_imports = [ast.get_source_segment(code, n) for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    new_imports = [i for i in new_imports if i and i not in have]
+    out = original.splitlines(True)
+    out[span[0] - 1:span[1]] = [body]
+    if new_imports:
+        top = ast.parse(original).body
+        last = max([n.end_lineno for n in top if isinstance(n, (ast.Import, ast.ImportFrom))], default=0)
+        text = "".join(out).splitlines(True)
+        text[last:last] = [i + "\n" for i in new_imports]
+        return "".join(text)
+    return "".join(out)
 
 
 def describe(finding: dict, check: dict | None) -> str:
@@ -115,6 +212,8 @@ def _type_name(node: ast.AST) -> str:
         outer = _type_name(node.value)
         if outer == "Optional":
             return _type_name(node.slice)
+        if outer == "Annotated" and isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            return _type_name(node.slice.elts[0])
         return outer
     if isinstance(node, ast.Attribute):
         return node.attr
@@ -211,6 +310,94 @@ def privileged_note(source: Path, check: dict | None) -> str:
             f"'{acct['username']}' with role {acct['role']} (created at {acct['file']}:{acct['line']}). It must keep this ability.")
 
 
+def _own_returns(fn: ast.AST) -> list[ast.Return]:
+    out, stack = [], list(fn.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue  # a nested function's return is not this one's
+        if isinstance(n, ast.Return):
+            out.append(n)
+        stack.extend(ast.iter_child_nodes(n))
+    return out
+
+
+def _return_kind(fn) -> str | None:
+    """What a function gives back, from the code alone: its annotation, or what every return statement returns
+    (a constant True/False -> bool, an annotated parameter -> its type). None when the code does not settle it."""
+    if fn.returns is not None:
+        return _type_name(fn.returns)
+    rets = _own_returns(fn)
+    if not rets:
+        return None
+    params = {a.arg: a.annotation for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+    kinds = set()
+    for r in rets:
+        v = r.value
+        if isinstance(v, ast.Constant) and isinstance(v.value, bool):
+            kinds.add("bool")
+        elif v is None or (isinstance(v, ast.Constant) and v.value is None):
+            kinds.add("None")
+        elif isinstance(v, ast.Name) and params.get(v.id) is not None:
+            kinds.add(_type_name(params[v.id]))
+        else:
+            return None
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+def dependency_returns(source: Path) -> dict[str, str]:
+    """{callable name: what it returns} for the project's classes with __call__ (dependencies used as Depends(C(...)))
+    and its top-level functions, where the code settles it."""
+    out: dict[str, str] = {}
+    for f in source.rglob("*.py"):
+        if any(part in SKIP_DIRS or part.startswith(".") for part in f.relative_to(source).parts):
+            continue
+        try:
+            tree = ast.parse(f.read_text(errors="replace"))
+        except (SyntaxError, OSError, ValueError):
+            continue
+        for n in tree.body:
+            fn = next((m for m in n.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name == "__call__"), None) \
+                if isinstance(n, ast.ClassDef) else n if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+            kind = _return_kind(fn) if fn is not None else None
+            if kind:
+                out[n.name] = kind
+    return out
+
+
+NOT_AN_OBJECT = ("bool", "None", "int", "str", "float")
+
+
+def misused_dependencies(fixed: str, original: str, returns: dict[str, str]) -> list[str]:
+    """Uses the fix adds of an injected value as an object (x.attr, x[...]) when the dependency gives a bool or None."""
+    bad = []
+    for fn in ast.walk(ast.parse(fixed)):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        a = fn.args
+        pos = a.posonlyargs + a.args
+        pairs = list(zip(pos[len(pos) - len(a.defaults):], a.defaults)) + [(k, d) for k, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None]
+        for arg in pos + a.kwonlyargs:
+            ann = arg.annotation
+            if isinstance(ann, ast.Subscript) and _type_name(ann.value) == "Annotated" and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) > 1:
+                pairs.append((arg, ann.slice.elts[1]))
+        for arg, dep in pairs:
+            if not (isinstance(dep, ast.Call) and _type_name(dep.func) == "Depends" and dep.args):
+                continue
+            target = dep.args[0]
+            name = _type_name(target.func) if isinstance(target, ast.Call) else _type_name(target)
+            kind = returns.get(name)
+            if kind not in NOT_AN_OBJECT:
+                continue
+            shown = f"Depends({name}(...))" if isinstance(target, ast.Call) else f"Depends({name})"
+            for n in ast.walk(fn):
+                if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.value, ast.Name) and n.value.id == arg.arg:
+                    use = ast.unparse(n)
+                    if use not in original:
+                        bad.append(f"{arg.arg} comes from {shown}, which returns a {kind}, not an object: {use} fails")
+    return sorted(set(bad))
+
+
 def _status_tuples(code: str) -> set[str]:
     out = set()
     for n in ast.walk(ast.parse(code)):
@@ -222,7 +409,7 @@ def _status_tuples(code: str) -> set[str]:
     return out
 
 
-def code_context(source: Path, file: Path) -> list[str]:
+def code_context(source: Path, file: Path, focus: str | None = None) -> list[str]:
     """What actually exists for the fix to use, collected from the code (not guessed): the definitions of every name the
     file imports from the project (classes with their members and enum values, function signatures), the classes of
     modules it imports, and the project's authorization helpers."""
@@ -245,7 +432,7 @@ def code_context(source: Path, file: Path) -> list[str]:
                     continue
                 if sub:  # a module imported by name (from db import models): its classes
                     out += [f"(module {alias.asname or alias.name}) {d}" for d in (_describe_def(n) for n in defs) if d and d.startswith("class ")][:15]
-                else:
+                elif focus is None or re.search(rf"\b{re.escape(alias.asname or alias.name)}\b", focus):
                     out += [d for d in (_describe_def(n) for n in defs if getattr(n, "name", None) == alias.name) if d]
     seen = set(out)
     for f in sorted(source.rglob("*.py")):
@@ -260,8 +447,11 @@ def code_context(source: Path, file: Path) -> list[str]:
             if d and AUTHZ.search(getattr(n, "name", "")) and d not in seen:
                 seen.add(d)
                 out.append(f"{d}    # in {f.relative_to(source)}")
-    out = out[:80]
+    out = out[:80] if focus is None else out[:40]
     out += [f"Depends({h}) gives {' or '.join(sorted(t))} (as the project declares it)" for h, t in sorted(dependency_types(source).items())][:10]
+    text = focus if focus is not None else file.read_text(errors="replace")
+    out += [f"{n}{'(...)' if n[:1].isupper() else ''} returns {k} (read from its code)" for n, k in sorted(dependency_returns(source).items())
+            if re.search(rf"\b{re.escape(n)}\b", text)][:10]
     return out
 
 
@@ -311,9 +501,26 @@ def prompt(rel: str, code: str, line: int, what: str, context: list[str] | None 
             "Answer with ONLY the complete corrected file in one ```python block, nothing else.\n/no_think")
 
 
+def prompt_function(rel: str, imports: str, handler: str, name: str, line: int, what: str, context: list[str] | None = None,
+                    feedback: str = "") -> str:
+    """Only the handler and what it can use: fewer tokens in, and only one function out."""
+    ctx = ("\nNames that exist in this code base (collected from the code; use only these, or names already imported):\n"
+           + "\n".join(f"- {c}" for c in context) + "\n") if context else ""
+    return (f"You fix one authorization vulnerability in a Python web API. An isolated runtime test proved it.\n\n"
+            f"Finding: {what}\nFile: {rel}, function {name} (line {line}).\n\nThe file's imports:\n```python\n{imports}\n```\n\n"
+            f"The handler:\n```python\n{handler}```\n{ctx}\n"
+            + (f"{feedback}\n\n" if feedback else "") +
+            "Rules: change only this function; use only names already imported or defined (or standard FastAPI/Flask features); "
+            "use an injected value only as what its dependency returns; keep its decorators, name and parameters; keep every "
+            "legitimate use the code and its comments describe (for example which roles may still do this) working - refusing "
+            "everyone is not a fix. A caller who may not do this must change nothing: neither the record the request names nor "
+            "the caller's own record.\n"
+            f"Answer with ONLY the corrected function {name} in one ```python block (new import lines, if any, first), nothing else.\n/no_think")
+
+
 def ask(host: str, model: str, text: str, timeout: float = 1800) -> str:
     user, _, h = host.partition("@")
-    req = json.dumps({"model": model, "prompt": text, "stream": False, "options": {"num_gpu": 0, "temperature": 0, "num_ctx": 8192}})
+    req = json.dumps({"model": model, "prompt": text, "stream": False, "options": {"num_gpu": 0, "temperature": 0, "num_ctx": 8192, "num_predict": 1536}})
     for _ in range(2):  # one reconnect: a dropped connection is the machine, not the answer
         p = subprocess.run([*ssh_command(user, h), "curl -s -m 1780 http://127.0.0.1:11434/api/generate -d @-"], input=req,
                            capture_output=True, text=True, timeout=timeout)
@@ -322,9 +529,17 @@ def ask(host: str, model: str, text: str, timeout: float = 1800) -> str:
     if p.returncode != 0:
         raise RuntimeError(f"the local model could not be reached (exit {p.returncode}{', curl timed out' if p.returncode == 28 else ''})")
     try:
-        return json.loads(p.stdout).get("response", "")
+        d = json.loads(p.stdout)
     except ValueError:
         raise RuntimeError("the local model returned no answer") from None
+    # measured by the model server itself, kept with the attempt (tokens in and out, time spent)
+    LAST_STATS.clear()
+    LAST_STATS.update({"tokens_in": d.get("prompt_eval_count"), "tokens_out": d.get("eval_count"),
+                       "model_seconds": round((d.get("total_duration") or 0) / 1e9, 1), "truncated": d.get("done_reason") == "length"})
+    return d.get("response", "")
+
+
+LAST_STATS: dict = {}
 
 
 def class_members(source: Path) -> dict[str, set[str]]:
@@ -381,7 +596,7 @@ def accept(original: str, answer: str, route_line: str) -> str | None:
     return fixed
 
 
-PROMPT_VERSION = "fixgen-2026-12-01.1"  # the rules and prompt an evaluation ran with; changed only as a new version
+PROMPT_VERSION = "fixgen-2026-12-01.2"  # the rules and prompt an evaluation ran with; changed only as a new version
 
 
 def propose_each(source: Path, result: dict, plan: dict, host: str, model: str = DEFAULT_MODEL, log=print,
@@ -393,16 +608,26 @@ def propose_each(source: Path, result: dict, plan: dict, host: str, model: str =
     record = []
     members = class_members(source)
     dep_types = dependency_types(source)
+    dep_returns = dependency_returns(source)
     for f in result.get("results", []):
+        if f.get("verdict") == "succeeded":
+            # a refused caller's request succeeded, but no unauthorized effect was observed: a working API is never
+            # "fixed" on a status code; the effect must first be measured (then it is "exploited", or no fix is needed)
+            record.append({"id": f["id"], "status": "needs evidence", "prompt_version": PROMPT_VERSION,
+                           "reason": "the request succeeded but no unauthorized effect was observed; verify the effect before fixing"})
+            continue
         if f.get("verdict") != "exploited":
             continue
         if f["id"] in (keep or {}):
             patches[f["id"]] = keep[f["id"]]
             record.append({"id": f["id"], "status": "kept", "reason": "its earlier fix was proven in the isolated copy", "prompt_version": PROMPT_VERSION})
             continue
+        stages, t_stage = {}, time.time()
         where = locate(source, f["method"], f["path"])
+        stages["locate"] = {"ok": bool(where), "seconds": round(time.time() - t_stage, 2)}
         if not where:
-            record.append({"id": f["id"], "status": "not located", "reason": "the route handler was not found in the code", "prompt_version": PROMPT_VERSION})
+            record.append({"id": f["id"], "status": "not located", "reason": "the route handler was not found in the code",
+                           "prompt_version": PROMPT_VERSION, "stages": stages})
             continue
         path, line = where
         rel = str(path.relative_to(source))
@@ -412,39 +637,63 @@ def propose_each(source: Path, result: dict, plan: dict, host: str, model: str =
             continue
         route_line = current.splitlines()[line - 1]
         what = " ".join(x for x in (describe(f, checks.get(f["id"])), privileged_note(source, checks.get(f["id"]))) if x)
-        text = prompt(rel, current, line, what, code_context(source, path), (feedback or {}).get(f["id"], ""))
+        t_stage = time.time()
+        span = handler_span(current, line)
+        if span:  # only the handler goes to the model and only the handler comes back (spliced into the file)
+            top = ast.parse(current).body
+            imports = "\n".join(ast.get_source_segment(current, n) or "" for n in top if isinstance(n, (ast.Import, ast.ImportFrom)))
+            handler = handler_source(current, span)
+            text = prompt_function(rel, imports, handler, span[2], line, what, code_context(source, path, handler), (feedback or {}).get(f["id"], ""))
+        else:
+            text = prompt(rel, current, line, what, code_context(source, path), (feedback or {}).get(f["id"], ""))
+        stages["understand"] = {"ok": True, "seconds": round(time.time() - t_stage, 2), "handler_only": bool(span)}
         fixed, why, infra, attempts = None, "the answer did not pass the checks (one file, compiles, route kept, small)", False, 0
+        tries: list[dict] = []
         t0 = time.time()
         for attempt in range(2):  # one retry, told what was wrong
             log(f"asking the local model about {f['method']} {f['path']} ({rel}:{line}), attempt {attempt + 1}")
+            t_gen = time.time()
             try:
                 answer = ask(host, model, text)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 why, infra = str(e), True  # the machine, not the answer: reported apart (still a fix not produced)
+                tries.append({"generate_seconds": round(time.time() - t_gen, 1), "error": "model unavailable"})
                 break
-            fixed = accept(current, answer, route_line)
+            tries.append({"generate_seconds": round(time.time() - t_gen, 1), **LAST_STATS})
+            t_static = time.time()
+            if span:
+                whole = splice(current, answer, span)
+                fixed = accept(current, f"```python\n{whole}```", route_line) if whole else None
+            else:
+                fixed = accept(current, answer, route_line)
             unknown = unknown_members(fixed, current, members) if fixed else []
             mistyped = wrong_dependency_types(fixed, current, dep_types) if fixed else []
+            mistyped += misused_dependencies(fixed, current, dep_returns) if fixed else []
             mistyped += [f"{n} is used but never imported or defined" for n in (undefined_names(fixed, current) if fixed else [])]
             attempts = attempt + 1
+            tries[-1].update({"static_ok": bool(fixed and not unknown and not mistyped), "static_seconds": round(time.time() - t_static, 2),
+                              "static_reason": None if fixed and not unknown and not mistyped else
+                              ("not a valid single-function change" if not fixed else "; ".join(unknown + mistyped)[:300])})
             if fixed and not unknown and not mistyped:
                 break
             if mistyped:
                 why = f"the answer would fail when it runs: {'; '.join(mistyped)}"
-                text = text.replace("\n/no_think", f"\nA previous answer was wrong: {'; '.join(mistyped)}. Import what you use and use the types the project uses.\n/no_think")
+                text = text.replace("\n/no_think", f"\nA previous answer was wrong: {'; '.join(mistyped)}. Import what you use and use injected values as what their dependencies return.\n/no_think")
             if unknown:
                 why = f"the answer uses names the code does not define: {', '.join(unknown)}"
                 hint = "; ".join(f"{u.split('.')[0]} defines: {', '.join(sorted(members[u.split('.')[0]]))}" for u in unknown)
                 text = text.replace("\n/no_think", f"\nA previous answer used {', '.join(unknown)}, which do not exist ({hint}). Use only existing names.\n/no_think")
             fixed = None
         seconds = round(time.time() - t0)
+        stages["generate"] = {"ok": any("tokens_out" in t for t in tries), "attempts": tries}
+        stages["static"] = {"ok": bool(fixed)}
         if not fixed:
             record.append({"id": f["id"], "status": "unavailable" if infra else "rejected", "reason": why, "file": rel, "line": line,
-                           "seconds": seconds, "prompt_version": PROMPT_VERSION})
+                           "seconds": seconds, "prompt_version": PROMPT_VERSION, "stages": stages})
             continue
         patches[f["id"]] = "".join(difflib.unified_diff(current.splitlines(True), fixed.splitlines(True), f"a/{rel}", f"b/{rel}"))
         record.append({"id": f["id"], "status": "proposed", "file": rel, "line": line, "model": model, "attempts": attempts,
-                       "seconds": seconds, "prompt_version": PROMPT_VERSION})
+                       "seconds": seconds, "prompt_version": PROMPT_VERSION, "stages": stages})
     return patches, record
 
 

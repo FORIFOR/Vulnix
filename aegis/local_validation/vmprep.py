@@ -216,11 +216,56 @@ def _as_pg() -> list[str]:
     return ["runuser", "-u", "postgres", "--"] if ROOT else ["sudo", "-u", "postgres"]
 
 
-def _sqlite_path(app: dict) -> Path | None:
+def _env_sqlite(app: dict) -> Path | None:
     for v in app.get("env", {}).values():
         if isinstance(v, str) and v.startswith("sqlite:///"):
             return Path(os.path.expanduser(v[len("sqlite:///"):]))
     return None
+
+
+def _sqlite_path(app: dict) -> Path | None:
+    if _env_sqlite(app):
+        return _env_sqlite(app)
+    found = app.get("sqlite_file")  # discovered in the copy's code (discover_sqlite), never configured by hand
+    return Path(found) if found else None
+
+
+SQLITE_NAME = re.compile(r"""['"]([\w./-]{1,200}\.(?:db|sqlite3?))['"]""")
+
+
+def discover_sqlite(root: Path) -> Path | None:
+    """The application's SQLite file when its code names it (e.g. 'sqlite:///' + join(root, 'database/database.db')):
+    the named file must exist inside this isolated copy (no link leading out of it) and be an SQLite database, and it
+    must be the only such file. Anything less certain is None: the state is then not reset and nothing is proven."""
+    root = Path(root).resolve()
+    found = set()
+    for f in root.rglob("*.py"):
+        if any(part.startswith(".") or part in ("venv", ".venv", "node_modules", "tests", "test") for part in f.relative_to(root).parts):
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        if "sqlite" not in text.lower():
+            continue
+        for name in SQLITE_NAME.findall(text):
+            for base in (root, f.parent, root / "instance"):
+                cand = base / name.lstrip("/") if not name.startswith("/") else Path(name)
+                if not cand.exists() or cand.is_symlink() or any(p.is_symlink() for p in cand.parents if p != p.parent and root in (p, *p.parents)):
+                    continue
+                real = cand.resolve()
+                try:
+                    real.relative_to(root)
+                except ValueError:
+                    continue  # outside the isolated copy
+                try:
+                    with open(real, "rb") as fh:
+                        if fh.read(16) != b"SQLite format 3\x00":
+                            continue
+                except OSError:
+                    continue
+                found.add(real)
+    return found.pop() if len(found) == 1 else None
 
 
 def check_identity(slot: str, app: dict, slots: Path | None = None) -> None:
@@ -305,6 +350,8 @@ def restore_snapshot(app: dict, dyn: Path, name: str) -> bool:
 
 def load_app(dyn: Path) -> dict:
     app = json.loads((dyn / "app.json").read_text())
+    found = (dyn / "sqlite-file").read_text().strip() if (dyn / "sqlite-file").exists() else ""
+    app["sqlite_file"] = found or None
     app["cwd"], app["venv"] = os.path.expanduser(app["cwd"]), os.path.expanduser(app["venv"])
     app["env"] = {k: os.path.expanduser(v) if v.startswith("~/") else v.replace("sqlite:///~/", f"sqlite:///{Path.home()}/") for k, v in app["env"].items()}
     return app
@@ -330,11 +377,12 @@ def prepare(slot: str) -> dict:
     running = dyn / "running-source"
     base = f"base-{now[:16]}"
     restarted = False
+    undiscovered = app["database"] == "sqlite" and not _env_sqlite(app) and not (dyn / "sqlite-file").exists()
     if _up(app["port"]) and (running.read_text().strip() if running.exists() else "") == now and snapshots_supported(app) \
             and (dyn / f"db-{base}.snapshot").exists() and not restore_snapshot(app, dyn, base):
         (dyn / f"db-{base}.snapshot").unlink()  # the clean state could not be restored: start over from an empty database
     if not _up(app["port"]) or (running.read_text().strip() if running.exists() else "") != now \
-            or (snapshots_supported(app) and not (dyn / f"db-{base}.snapshot").exists()):
+            or (snapshots_supported(app) and not (dyn / f"db-{base}.snapshot").exists()) or undiscovered:
         # new code (or no clean state recorded for it): an empty database, nothing left from earlier code or runs
         stop_app(dyn)
         fresh_database(app)
@@ -350,6 +398,10 @@ def prepare(slot: str) -> dict:
         raise SystemExit("the application serves no API description (OpenAPI) at the usual paths")
     if restarted:
         inits = init_endpoints(target, spec, dyn)
+        if app["database"] == "sqlite" and not _env_sqlite(app):  # found again on every clean start (the code may have changed)
+            db = discover_sqlite(Path(app["cwd"]))
+            (dyn / "sqlite-file").write_text(str(db) if db else "")
+            app["sqlite_file"] = str(db) if db else None
         clean = save_snapshot(app, dyn, base)
     else:
         # every run starts from the same clean state of this code (restored just above), not from earlier runs

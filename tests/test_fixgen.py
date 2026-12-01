@@ -128,6 +128,62 @@ class FixGen(unittest.TestCase):
             self.assertEqual(conflicts, ["a2"])  # a second change to the same lines is reported, never forced
             self.assertEqual(Path(d, "roles.py").read_text(), two)  # the original is never written
             self.assertTrue(record[0]["prompt_version"])
+            st = record[0]["stages"]  # each stage's outcome is kept, so a failure can be traced to its stage
+            self.assertTrue(st["locate"]["ok"] and st["understand"]["handler_only"] and st["static"]["ok"])
+            self.assertTrue(st["generate"]["attempts"][0]["static_ok"])
+
+    def test_handlers_named_by_an_openapi_operation_id_are_located(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "api_views").mkdir()
+            Path(d, "api_views", "users.py").write_text("import x\n\n\ndef get_all_users():\n    return []\n\n\ndef debug():\n    return 1\n")
+            Path(d, "specs").mkdir()
+            Path(d, "specs", "openapi3.yml").write_text("openapi: 3.0.0\npaths:\n  /users/v1/_debug:\n    get:\n      operationId: api_views.users.debug\n"
+                                                         "  /users/v1:\n    get:\n      operationId: api_views.users.get_all_users\n")
+            f, line = fixgen.locate(Path(d), "GET", "/users/v1/_debug")
+            self.assertEqual((f.name, line), ("users.py", 8))
+            self.assertIsNone(fixgen.locate(Path(d), "POST", "/users/v1"))
+
+    def test_only_the_handler_is_regenerated_and_spliced_back(self):
+        original = "from fastapi import Depends\nimport os\n\n\n@router.get('/a')\ndef a(x):\n    return x\n\n\n@router.get('/b')\ndef b(y):\n    return y\n"
+        span = fixgen.handler_span(original, 5)
+        self.assertEqual(span, (5, 7, "a"))
+        self.assertIn("def a(x):", fixgen.handler_source(original, span))
+        self.assertNotIn("def b", fixgen.handler_source(original, span))
+        answer = "```python\nfrom fastapi import HTTPException\n\n@router.get('/a')\ndef a(x):\n    if not x:\n        raise HTTPException(404)\n    return x\n```"
+        fixed = fixgen.splice(original, answer, span)
+        self.assertIn("from fastapi import HTTPException", fixed)
+        self.assertIn("raise HTTPException(404)", fixed)
+        self.assertIn("def b(y):\n    return y", fixed)  # the rest of the file untouched
+        self.assertIsNone(fixgen.splice(original, "```python\ndef other():\n    pass\n```", span))  # not the same function
+
+    def test_what_an_injected_dependency_returns_is_read_from_the_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "checker.py").write_text("class Checker:\n    def __init__(self, roles):\n        self.roles = roles\n"
+                                             "    def __call__(self, user: User = Depends(get_user)):\n        if user.role not in self.roles:\n"
+                                             "            raise HTTPException(403)\n        return True\n"
+                                             "def get_user(token) -> User:\n    return lookup(token)\n"
+                                             "def current(token):\n    u = lookup(token)\n    return u\n")
+            ret = fixgen.dependency_returns(Path(d))
+        self.assertEqual(ret["Checker"], "bool")
+        self.assertEqual(ret["get_user"], "User")
+        self.assertNotIn("current", ret)  # not known from the code: no claim
+        bad = "def h(order_id, auth=Depends(Checker([1]))):\n    return auth.id\n"
+        self.assertEqual(fixgen.misused_dependencies(bad, "", ret), ["auth comes from Depends(Checker(...)), which returns a bool, not an object: auth.id fails"])
+        self.assertEqual(fixgen.misused_dependencies("def h(auth=Depends(Checker([1]))):\n    return auth\n", "", ret), [])
+        self.assertEqual(fixgen.misused_dependencies("def h(u=Depends(get_user)):\n    return u.id\n", "", ret), [])
+
+    def test_a_request_that_only_succeeded_is_never_sent_for_a_fix(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "roles.py").write_text(ORIGINAL)
+            result = {"results": [{"id": "s", "kind": "object_ownership", "verdict": "succeeded", "method": "PUT", "path": "/users/update_role"}]}
+            asked = []
+            orig, fixgen.ask = fixgen.ask, lambda *a, **k: asked.append(a) or ""
+            try:
+                patches, record = fixgen.propose_each(Path(d), result, {"checks": []}, "u@h", log=lambda m: None)
+            finally:
+                fixgen.ask = orig
+        self.assertEqual((patches, asked), ({}, []))  # no code is changed on a status code alone
+        self.assertEqual(record[0]["status"], "needs evidence")
 
     def test_status_tuples_are_rejected_where_the_framework_ignores_them(self):
         route = '@router.put("/users/update_role")'
