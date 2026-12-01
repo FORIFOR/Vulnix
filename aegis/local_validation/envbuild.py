@@ -103,24 +103,59 @@ def detect(source: str) -> dict:
             m = re.search(r"^\s*(\w+)\.run\(", text, re.M)
             if m:
                 found.append(("flask", f, m.group(1)))
-    if not found:
-        raise BuildError("対応するフレームワーク（FastAPI・Flask）の起動箇所が見つかりません")
-    # the entry the project itself starts (Dockerfile, Procfile, ...: "uvicorn app.main:app"), else the shallowest one
-    # that is not an old copy or a debug script
+    found = [(k, f, v, _project_root(f, top)) for k, f, v in found]
+    # the entry the project itself starts (Dockerfile, Procfile, compose: "uvicorn app.main:app"), else the shallowest
+    # one that is not an old copy or a debug script
     launch = " ".join(p.read_text(errors="replace")[:20000] for pat in ("Dockerfile*", "Procfile", "*.toml", "*.yaml", "*.yml", "Makefile")
                       for p in top.glob(pat) if p.is_file())
     named = set(re.findall(r"(?:uvicorn|gunicorn|hypercorn|flask\s+--app|FLASK_APP=)\S*\s+(?:[^\s:]+\s+)*?([\w.]+:\w+)", launch))
+    # an app built by a factory ("app = create_app()"): the module the launcher names, found in the folder it runs from
+    uses = "fastapi" if any(re.search(r"^\s*(?:from fastapi\b|import fastapi\b)", f.read_text(errors="replace"), re.M) for f in _py_files(top)) else "flask"
+    for ref in sorted(named):
+        mod, var = ref.split(":")
+        for f in _py_files(top):
+            if f.with_suffix("").as_posix().endswith("/" + mod.replace(".", "/")) and \
+                    re.search(rf"^{re.escape(var)}\s*(?::[^=]+)?=", f.read_text(errors="replace"), re.M):
+                cwd = Path(*f.parts[:len(f.parts) - len(mod.split("."))])
+                if top == cwd or top in cwd.parents:
+                    found.append((uses, f, var, cwd))
+    if not found:
+        raise BuildError("対応するフレームワーク（FastAPI・Flask）の起動箇所が見つかりません")
 
     def rank(x):
-        mod = f"{_module(x[1], _project_root(x[1], top))}:{x[2]}"
+        mod = f"{_module(x[1], x[3])}:{x[2]}"
         return (mod not in named, x[0] != "fastapi", bool(re.search(r"old|legacy|backup|debug|test|example", x[1].name, re.I)), len(x[1].parts))
-    kind, entry, var = sorted(found, key=rank)[0]
-    root = _project_root(entry, top)
+    kind, entry, var, root = sorted(found, key=rank)[0]
+    deps_root = _project_root(entry, top)  # where the dependencies are declared (may be above the folder it runs from)
     deps, requires = [], None
-    if (root / "pyproject.toml").exists():
-        meta = tomllib.loads((root / "pyproject.toml").read_text()).get("project", {})
+    if (deps_root / "pyproject.toml").exists():
+        doc = tomllib.loads((deps_root / "pyproject.toml").read_text())
+        meta = doc.get("project", {})
         deps, requires = list(meta.get("dependencies", [])), meta.get("requires-python")
-    requirements = (root / "requirements.txt").exists()
+        poetry = ((doc.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+        if not deps and poetry:
+            # Poetry: the versions its lock file pinned
+            # Poetry: every package its lock file pinned for the main group (indirect ones too: an unpinned indirect
+            # dependency is how an old app breaks), never Windows- or macOS-only ones
+            locked, lock = {}, []
+            if (deps_root / "poetry.lock").exists():
+                lock = tomllib.loads((deps_root / "poetry.lock").read_text()).get("package", [])
+                for pkg in lock:
+                    locked[str(pkg.get("name", "")).lower().replace("_", "-")] = pkg.get("version")
+            for name, spec in poetry.items():
+                if name.lower() == "python":
+                    requires = spec if isinstance(spec, str) else (spec or {}).get("version")
+                    continue
+                extras = spec.get("extras") if isinstance(spec, dict) else None
+                v = locked.get(name.lower().replace("_", "-"))
+                deps.append(f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{'==' + v if v else ''}")
+            direct = {d.split("[")[0].split("=")[0].lower().replace("_", "-") for d in deps}
+            for pkg in lock:
+                n, v = str(pkg.get("name", "")).lower().replace("_", "-"), pkg.get("version")
+                main = "main" in (pkg.get("groups") or []) or pkg.get("category") == "main" or ("groups" not in pkg and "category" not in pkg)
+                if n and v and n not in direct and main and not re.search(r"win32|darwin|cygwin", str(pkg.get("markers", ""))):
+                    deps.append(f"{n}=={v}")
+    requirements = (deps_root / "requirements.txt").exists()
     if not deps and not requirements:
         raise BuildError("依存関係の定義（requirements.txt・pyproject.toml）が見つかりません")
     code = "\n".join(p.read_text(errors="replace") for p in _py_files(root))
@@ -131,10 +166,11 @@ def detect(source: str) -> dict:
         db = "unsupported:mongodb"
     minor = None
     if requires:
-        m = re.search(r">=\s*3\.(\d+)", requires)
+        m = re.search(r"(?:>=|\^|~|==)\s*3\.(\d+)", requires)
         minor = int(m.group(1)) if m else None
     frontend = sorted(str(p.parent.relative_to(top)) for p in top.rglob("package.json") if "node_modules" not in p.parts)[:5]
     return {"framework": kind, "root": str(root.relative_to(top)) if root != top else "", "entry": f"{_module(entry, root)}:{var}",
+            "deps_root": str(deps_root.relative_to(top)) if deps_root != top else "",
             "requirements": requirements, "dependencies": deps, "python_minor": minor, "database": db,
             "settings": _settings(root), "env_names": sorted(set(re.findall(r"os\.(?:environ\.get|getenv)\(\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]", code))
                                                              | set(re.findall(r"os\.environ\[\s*['\"]([A-Z][A-Z0-9_]{1,60})['\"]\s*\]", code))),
@@ -163,8 +199,29 @@ def emulator_settings(env_names: list[str]) -> dict:
 
 
 def signing_secrets(env_names: list[str]) -> dict:
-    """Synthetic values for the app's own signing secrets and salts (HMAC of share links, state tokens)."""
-    return {n: secrets.token_hex(24) for n in env_names if re.search(r"_(SECRET|SALT)$", n)}
+    """Synthetic values for the app's own signing secrets and salts (HMAC of share links, state tokens, JWT keys)."""
+    return {n: secrets.token_hex(24) for n in env_names
+            if re.search(r"_(SECRET|SALT)$", n) or re.fullmatch(r"(?:(?:JWT|SESSION|APP|AUTH|TOKEN)_)?SECRET(?:_KEY)?|JWT_(?:SECRET_)?KEY", n)}
+
+
+def database_env(env_names: list[str], db_url: str, user: str, password: str, name: str) -> dict:
+    """The app's database settings read from environment variables (POSTGRES_HOST, DB_USER, DATABASE_URL ...): the
+    synthetic loopback database."""
+    out = {}
+    for n in env_names:
+        if re.fullmatch(r"(?:DATABASE|DB|SQLALCHEMY_DATABASE)_(?:URL|URI|DSN)", n):
+            out[n] = db_url
+        elif re.fullmatch(r"(?:POSTGRES|PG|DB|DATABASE)_(?:SERVER|HOST(?:NAME)?)", n):
+            out[n] = "127.0.0.1"
+        elif re.fullmatch(r"(?:POSTGRES|PG|DB|DATABASE)_PORT", n):
+            out[n] = "5432"
+        elif re.fullmatch(r"(?:POSTGRES|PG|DB|DATABASE)_USER(?:NAME)?", n):
+            out[n] = user
+        elif re.fullmatch(r"(?:POSTGRES|PG|DB|DATABASE)_PASS(?:WORD)?", n):
+            out[n] = password
+        elif re.fullmatch(r"(?:POSTGRES|PG)_DB|(?:DB|DATABASE)_NAME|POSTGRES_DATABASE", n):
+            out[n] = name
+    return out
 
 
 def synthetic_settings(fields: list[dict], db: str, db_url: str) -> tuple[dict, dict | None]:
@@ -312,7 +369,7 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
         pip = f"{venv}/bin/pip install -q"
     reqs = list(prof["dependencies"])
     if prof["requirements"]:
-        base_dir = Path(source).expanduser() / prof["root"]
+        base_dir = Path(source).expanduser() / prof.get("deps_root", prof["root"])
         reqs += [ln.split("#", 1)[0].strip() for ln in (base_dir / "requirements.txt").read_text(errors="replace").splitlines()]
     reqs = [x for x in reqs if x]
     skipped = [x for x in reqs if not REQUIREMENT.match(x)]
@@ -340,6 +397,8 @@ def build(source: str, vm: str, slot: str, port: int, overrides: dict, prefix: s
               else f"sqlite:///{root.replace('~/', '~/')}/vulnix-synthetic.db")
     env, admin = synthetic_settings(prof["settings"], prof["database"], db_url)
     env.update(signing_secrets(prof.get("env_names", [])))
+    if prof["database"] == "postgres":
+        env.update(database_env(prof.get("env_names", []), db_url.replace("+psycopg", ""), "vulnix", db_pw, f"vx_{slot.replace('-', '_')}"))
     if prof["database"] == "firebase":
         env.update(emulator_settings(prof.get("env_names", [])))
         env["GOOGLE_APPLICATION_CREDENTIALS"] = f"{base}/dyn/synthetic-sa.json"

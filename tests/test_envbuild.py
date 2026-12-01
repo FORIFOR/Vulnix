@@ -54,6 +54,26 @@ class Detect(unittest.TestCase):
         self.assertEqual(env["FIRESTORE_EMULATOR_HOST"], "127.0.0.1:8080")
         self.assertEqual(set(envbuild.signing_secrets(p["env_names"])), {"WATCH_TOKEN_SECRET"})  # *_SECRET_KEY of a vendor stays unset
 
+    def test_factory_app_named_by_compose_with_poetry_and_env_database(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "pyproject.toml", '[tool.poetry.dependencies]\npython = "^3.10"\nfastapi = "^0.103"\nuvicorn = {extras = ["standard"], version = "^0.23"}\n')
+            write(d, "poetry.lock", '[[package]]\nname = "fastapi"\nversion = "0.103.2"\n[[package]]\nname = "uvicorn"\nversion = "0.23.2"\n'
+                  '[[package]]\nname = "pydantic"\nversion = "2.4.2"\ngroups = ["main"]\n[[package]]\nname = "pytest"\nversion = "8"\ngroups = ["dev"]\n'
+                  '[[package]]\nname = "pywin32"\nversion = "1"\ngroups = ["main"]\nmarkers = "sys_platform == \\"win32\\""\n')
+            write(d, "docker-compose.yml", 'services:\n  web:\n    command: bash -c "alembic upgrade head && uvicorn main:app --port 8091"\n')
+            write(d, "app/init_app.py", "from fastapi import FastAPI\ndef init_app():\n    app = FastAPI()\n    return app\n")
+            write(d, "app/main.py", "import os\nfrom init_app import init_app\napp = init_app()\nH = os.getenv('POSTGRES_SERVER')\n"
+                  "P = os.getenv('POSTGRES_PASSWORD')\nK = os.getenv('JWT_SECRET_KEY')\nimport psycopg2\n")
+            write(d, "app/alembic.ini", "")
+            p = envbuild.detect(d)
+        self.assertEqual((p["framework"], p["root"], p["deps_root"], p["entry"], p["python_minor"]), ("fastapi", "app", "", "main:app", 10))
+        # the indirect pin comes along; dev-only and Windows-only packages do not
+        self.assertEqual(p["dependencies"], ["fastapi==0.103.2", "uvicorn[standard]==0.23.2", "pydantic==2.4.2"])
+        self.assertTrue(p["alembic"])
+        env = envbuild.database_env(p["env_names"], "postgresql://vulnix:pw@127.0.0.1:5432/vx", "vulnix", "pw", "vx")
+        self.assertEqual((env["POSTGRES_SERVER"], env["POSTGRES_PASSWORD"]), ("127.0.0.1", "pw"))
+        self.assertIn("JWT_SECRET_KEY", envbuild.signing_secrets(p["env_names"]))
+
     def test_flask_entry_and_unsupported_project(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, "requirements.txt", "flask\n")
