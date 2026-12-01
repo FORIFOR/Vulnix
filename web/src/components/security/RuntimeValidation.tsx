@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getJSON, postJSON } from "@/lib/api";
 import { sourceManifest, type RuntimeReport } from "@/lib/security-graph/graph";
-import { RuntimeResults, type RuntimeRun } from "./RuntimeResults";
+import { createPortal } from "react-dom";
+import { RuntimeResults, type CodeLocation, type RuntimeRun } from "./RuntimeResults";
 
 const endpoint = "/api/assets/runtime-validation";
 const btn = "rounded-lg border border-zinc-300 px-3 py-1.5 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800";
@@ -24,7 +25,8 @@ const STATUS: Record<string, string> = { waiting: "承認待ち（別の承認�
  * same code as the selected folder, request, get a distinct approver's approval, start, stop at any time. A finished run's
  * evidence is applied to the A2B items directly (no file handling).
  */
-export function RuntimeValidation({ files, onResult }: { files: File[]; onResult: (report: RuntimeReport | null) => void }) {
+export function RuntimeValidation({ files, onResult, locate }: { files: File[]; onResult: (report: RuntimeReport | null) => void;
+  locate?: (method: string, path: string) => CodeLocation[] }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -134,7 +136,15 @@ export function RuntimeValidation({ files, onResult }: { files: File[]; onResult
             <button type="button" className="rounded-lg border border-red-300 px-3 py-1.5 text-sm font-medium text-red-800 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:text-red-200"
               disabled={busy} onClick={() => act({ action: "cancel", id: job!.id })}>停止する</button>}
         </div>
-        {resultSame && result && env && <RuntimeResults run={result} title={env.title} previous={previous} />}
+        {resultSame && result && env && (() => {
+          const canReverify = !!(view?.may_request && !active && described && same && view.available);
+          const results = <RuntimeResults run={result} title={env.title} previous={previous} locate={locate}
+            onReverify={canReverify ? () => { if (!busy && !active) void act({ action: "request", environment: env.id, plan_sha256: described!.plan_sha256, source_sha256: described!.source.sha256 }); } : undefined}
+            reverifyBusy={busy} reverifyNote="修正したコードを隔離環境に反映すると、同じ計画で再検証を依頼できます（別の承認責任者の承認後に実行）。" />;
+          // the results get their own place on the page (sections of their own, full width), not this control box
+          const slot = typeof document !== "undefined" ? document.getElementById("vx-runtime-results") : null;
+          return slot ? <>{createPortal(results, slot)}<p className="text-xs text-zinc-500">結果はページ上部の「Security overview」に表示しています。</p></> : results;
+        })()}
         <p className="text-xs text-zinc-500">依頼者とは別の承認責任者の承認後に、依頼者が開始します。依頼・開始・停止・結果は監査ログに記録され、緊急停止で実行中の検証も止まります。</p>
       </>}
     </div>

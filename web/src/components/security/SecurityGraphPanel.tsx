@@ -78,6 +78,12 @@ export function SecurityGraphPanel({ graph: staticGraph, files = [] }: { graph: 
       return { key, screens, auth, own, fl, worst: Math.min(...items.map((i) => rank[i.status])) };
     }).sort((a, b) => a.worst - b.worst || a.key.localeCompare(b.key));
   }, [graph]);
+  // where the static analysis found each API's handler (for the runtime findings)
+  const locate = (method: string, path: string) => {
+    const norm = (p: string) => p.replace(/\{[^}]*\}/g, "{}").replace(/\/+$/, "");
+    const hits = staticGraph.a2b.filter((a) => a.method.toUpperCase() === method.toUpperCase() && norm(a.endpoint) === norm(path)).flatMap((a) => a.code);
+    return [...new Map(hits.map((c) => [`${c.file}:${c.line}`, c])).values()];
+  };
   return (
     <section aria-label="画面・API・認可の関係（A2B）" className="space-y-4 rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -97,7 +103,7 @@ export function SecurityGraphPanel({ graph: staticGraph, files = [] }: { graph: 
           {runtime.unmatched.length > 0 && <p className="text-xs text-zinc-500">静的解析の項目に対応しない検証結果 {runtime.unmatched.length}件：{runtime.unmatched.slice(0, 5).map((u) => `${u.method} ${u.path}`).join("、")}</p>}
           <button type="button" className="text-xs underline" onClick={() => { setRuntime(null); setOnlyExploited(false); }}>実行時検証の結果を外す</button>
         </> : <p className="text-xs text-zinc-500">まだ読み込んでいません。上の項目はすべて静的解析の結果で、攻撃が成立するか・防御できるかは実測していません。</p>}
-        <RuntimeValidation files={files} onResult={onRuntime} />
+        <RuntimeValidation files={files} onResult={onRuntime} locate={locate} />
         <PlanCandidates graph={staticGraph} />
         <details className="text-xs"><summary className="cursor-pointer text-zinc-500">別の端末で得た検証結果を読み込む</summary>
         <label className="block text-xs">検証結果（vulnix.runtime_a2b.v1 の JSON）を読み込む

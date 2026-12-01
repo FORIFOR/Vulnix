@@ -13,6 +13,9 @@ ALLOWED, BASELINE_FAILED = "allowed", "baseline_failed"
 DEFENDED, EXPLOITED, REVIEW, INCONCLUSIVE = "defended", "exploited", "review", "inconclusive"
 # a refused role's request succeeded, but no protected data / record change was observed: unauthorised success, not a proven leak
 SUCCEEDED = "succeeded"
+# a refused role's change request succeeded, but the subject's record was measured unchanged (it changed something
+# of its own): a defence once the owner's own change proved the read-back works
+UNAFFECTED = "unaffected"
 # per check
 CHECK_DEFENDED, CHECK_EXPLOITED, CHECK_REVIEW, CHECK_UNVERIFIED = "defended", "exploited", "review", "unverified"
 CHECK_SUCCEEDED = "unauthorized_success"
@@ -72,6 +75,8 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
         # status-proof checks are routes whose success is the capability itself (issuing a share link, deleting,
         # changing a record): a refused role that succeeds has done it ("request succeeded", not "data shown").
         # A probed record that did not change, or a response without the marker, is only "review".
+        if allow_proof == "status" and state_changed is False:
+            return UNAFFECTED
         return SUCCEEDED if allow_proof == "status" and state_changed is None else REVIEW
     return REVIEW
 
@@ -85,8 +90,9 @@ def check_verdict(roles: dict[str, str]) -> str:
         return CHECK_UNVERIFIED
     if any(v == SUCCEEDED for v in roles.values()):
         return CHECK_SUCCEEDED
+    # an unaffected record counts only next to an owner whose own change was observed (no baseline failure above)
     denied = [v for v in roles.values() if v != ALLOWED]
-    if denied and all(v == DEFENDED for v in denied):
+    if denied and all(v in (DEFENDED, UNAFFECTED) for v in denied) and (UNAFFECTED not in denied or ALLOWED in roles.values()):
         return CHECK_DEFENDED
     if any(v == INCONCLUSIVE for v in roles.values()):
         return CHECK_UNVERIFIED

@@ -238,9 +238,19 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
         # changes (delete, update): the refused roles first, so the owner's own change cannot hide them
         reads = check["method"] in ("GET", "HEAD")
         order = sorted(check["expect"].items(), key=lambda kv: (kv[1] != "allow") if reads else (kv[1] == "allow"))
+        base_check = check
         for role, expect in order:
             if stopped():
                 raise SystemExit("stopped")
+            # each caller writes its own variant of the marker: an earlier caller's write can neither hide nor fake
+            # a later caller's (the owner's own update stays observable after an attacker's)
+            watch = (base_check.get("state") or {}).get("watch") if isinstance(base_check.get("state"), dict) else None
+            if watch and base_check.get("body") is not None:
+                own = watch + "R" + hashlib.sha256(role.encode()).hexdigest()[:4]
+                check = {**base_check, "body": json.loads(json.dumps(base_check["body"]).replace(watch, own)),
+                         "state": {**base_check["state"], "watch": own}}
+            else:
+                check = base_check
             if role in missing:
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
@@ -260,6 +270,11 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
                 changed = None if probe_failed else (after == "token" and before != "token")
             else:
                 probe_failed = before is not None and "unreachable" in (before, after)
+                st = check.get("state") or {}
+                if not probe_failed and isinstance(st, dict) and "path" in st:
+                    # the record must have been read before; after the request too, unless it was a delete
+                    ok = lambda x: isinstance(x, str) and x[:1] == "2"
+                    probe_failed = not ok(before) or (check["method"] != "DELETE" and not ok(after))
                 changed = None if before is None or probe_failed else before != after
             seen = bool(check["marker"]) and check["marker"].encode() in body
             secret = bool(check.get("secret")) and expect == "deny" and check["secret"].encode() in body

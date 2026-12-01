@@ -362,7 +362,7 @@ class RuntimeValidationControl:
                 v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed, secret, c.get("exposure"),
                                             c.get("declared_auth", False), ghost)
                 if c.get("state") and changed is None and not (seen or secret):  # the database effect was not observed
-                    v = assertions.BASELINE_FAILED if expect == "allow" else (assertions.INCONCLUSIVE if v == assertions.DEFENDED else v)
+                    v = assertions.BASELINE_FAILED if expect == "allow" else (v if v == assertions.EXPLOITED else assertions.INCONCLUSIVE)
                 roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed,
                                **({"same_as_missing": True} if ghost else {}), "verdict": v}
             verdict = assertions.check_verdict({k: v["verdict"] for k, v in roles.items()})

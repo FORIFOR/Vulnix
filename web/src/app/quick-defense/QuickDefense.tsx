@@ -400,6 +400,8 @@ export default function QuickDefense({ bundledFeed }: { bundledFeed: unknown }) 
         </div>
         {error && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{error}</p>}
       </section>
+      {/* runtime results (from the isolated environment) get their own full-width place here */}
+      <div id="vx-runtime-results" className="empty:hidden lg:-mx-32 xl:-mx-56" />
       {signedIn ? <ReviewedDefense files={files} />
         : <p className="text-sm text-zinc-600 dark:text-zinc-400">
           隔離環境でのレビュー済み防御テストと、サイト・APIの診断は<Link className="underline" href="/login">ログイン</Link>後に使えます。

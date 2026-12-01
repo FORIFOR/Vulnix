@@ -255,6 +255,8 @@ ACC_SPEC = {
                 "username": {"type": "string"}, "email": {"type": "string"}, "admin": {"type": "boolean"}}}}}}}}}}},
         "/users": {"get": {}},
         "/users/_debug": {"get": {}},
+        "/profile": {"get": {"security": [{"bearer": []}]}, "put": {"security": [{"bearer": []}], "requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "properties": {"username": {"type": "string"}, "nickname": {"type": "string"}}, "required": ["username"]}}}}}},
         "/users/{username}/password": {"put": {"security": [{"bearer": []}], "requestBody": {"content": {"application/json": {"schema": {
             "type": "object", "properties": {"password": {"type": "string"}}, "required": ["password"]}}}}}},
     },
@@ -290,6 +292,8 @@ def accounts_app(vuln: bool):
                 return self._send(200, [{"username": u, "email": d["email"]} for u, d in users.items()])
             if self.path == "/users/_debug":  # BUG (both builds): passwords in plain text to anyone
                 return self._send(200, [{"username": u, **d} for u, d in users.items()])
+            if self.path == "/profile":
+                return self._send(200, {"username": who, "nickname": users[who].get("nickname")}) if who else self._send(401, {})
             self._send(404, {})
 
         def do_POST(self):
@@ -305,6 +309,15 @@ def accounts_app(vuln: bool):
             self._send(404, {})
 
         def do_PUT(self):
+            if self.path == "/profile":  # BUG when vuln: the account to change is taken from the body
+                who, b = self._who(), self._body()
+                if not who:
+                    return self._send(401, {})
+                target = b.get("username") if vuln else who
+                if target not in users:
+                    return self._send(404, {})
+                users[target]["nickname"] = b.get("nickname")
+                return self._send(200, {})
             who, name = self._who(), self.path.split("/")[2]
             if not who:
                 return self._send(401, {})
@@ -343,6 +356,10 @@ class AccountChecks(unittest.TestCase):
         self.assertEqual(pw["verdict"], assertions.CHECK_EXPLOITED)
         self.assertTrue(pw["roles"]["other_org"]["state_changed"])  # the new password logs in: observed, not inferred
         self.assertEqual(r["account.privilege.signup"]["verdict"], assertions.CHECK_EXPLOITED)
+        prof = r["account.update.profile.put"]
+        self.assertEqual(prof["verdict"], assertions.CHECK_EXPLOITED)
+        # the owner's own change is still observed after the attacker's (each caller writes its own marker)
+        self.assertEqual(prof["roles"]["subject"]["verdict"], assertions.ALLOWED)
 
     def test_secure_build(self):
         r = self._run(False)
@@ -350,6 +367,7 @@ class AccountChecks(unittest.TestCase):
         self.assertEqual(r["account.list.users._debug"]["verdict"], assertions.CHECK_EXPLOITED)
         self.assertEqual(r["account.password.users.username.password"]["verdict"], assertions.CHECK_DEFENDED)
         self.assertEqual(r["account.privilege.signup"]["verdict"], assertions.CHECK_DEFENDED)  # the field was ignored
+        self.assertEqual(r["account.update.profile.put"]["verdict"], assertions.CHECK_DEFENDED)
 
     def test_identity_exposure_rules(self):
         rv = assertions.role_verdict
@@ -401,6 +419,32 @@ class AccountChecks(unittest.TestCase):
         self.assertEqual(ids["account.privilege.roles"]["body"]["role"], "admin")  # the most privileged, not the default
         # a comment naming the subject is read back through the subject's own profile, never the shared list
         self.assertEqual(ids["account.update.comments.post"]["state"]["path"], "/profile")
+
+    def test_a_read_back_that_never_reads_the_record_is_no_defence(self):
+        class Blind(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code):
+                self.send_response(code); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+
+            def do_GET(self):  # the read-back route fails for everyone
+                self._reply(404)
+
+            def do_PUT(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0)); self._reply(200)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Blind)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        w = autoplan.marker("w")
+        plan = validate({"version": 1, "target": f"http://127.0.0.1:{srv.server_address[1]}", "roles": {
+            "subject": {"token_env": "VULNIX_TEST_TOKEN_SUBJECT"}, "other_org": {"token_env": "VULNIX_TEST_TOKEN_OTHER"}},
+            "checks": [{"id": "r.update", "kind": "object_ownership", "method": "PUT", "path": "/r/{id}", "params": {"id": "x1"}, "disposable": True,
+                        "allow_proof": "status", "body": {"title": w}, "state": {"path": "/r/{id}", "params": {"id": "x1"}, "as": "subject", "watch": w},
+                        "expect": {"other_org": "deny", "subject": "allow"}}]})
+        rep = run(plan, {"VULNIX_TEST_TOKEN_SUBJECT": "a", "VULNIX_TEST_TOKEN_OTHER": "b"}, attestation={"ok": True})
+        self.assertEqual(rep["results"][0]["verdict"], assertions.CHECK_UNVERIFIED)
+        self.assertEqual(rep["results"][0]["roles"]["other_org"]["verdict"], assertions.INCONCLUSIVE)
 
     def test_same_answer_as_for_a_missing_record_is_a_refusal(self):
         rv = assertions.role_verdict
