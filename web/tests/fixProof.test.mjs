@@ -8,9 +8,10 @@ const { proveFixes, regressions, newErrors, unintendedChanges } = await import(`
 const o = (expect, verdict, extra = {}) => ({ expect, status: verdict === "allowed" ? 200 : 403, verdict, ...extra });
 const check = (id, verdict, roles) => ({ id, kind: "object_ownership", method: "PUT", path: `/${id}`, verdict, roles });
 const before = { results: [check("a", "exploited", { subject: o("allow", "allowed"), other_org: o("deny", "exploited") }),
-  check("b", "defended", { subject: o("allow", "allowed"), other_org: o("deny", "defended") })], bindings: { source: { sha256: "1".repeat(64) } } };
+  check("b", "defended", { subject: o("allow", "allowed"), other_org: o("deny", "defended") })], bindings: { source: { sha256: "1".repeat(64) } },
+  state_reset: "snapshot" };
 const fixed = (aRoles, extra = {}) => ({ results: [check("a", aRoles.verdict, aRoles.roles), check("b", "defended", { subject: o("allow", "allowed"), other_org: o("deny", "defended") })],
-  bindings: { source: { sha256: "2".repeat(64) } }, ...extra });
+  bindings: { source: { sha256: "2".repeat(64) } }, state_reset: "snapshot", ...extra });
 const ok = { originalUnchanged: true, approvedSource: "2".repeat(64) };
 
 test("a fix is proven only when the attack is refused, the owner still succeeds, nothing regresses and it repeats", () => {
@@ -56,4 +57,25 @@ test("new server errors or a refused caller's change anywhere fail the proof", (
   leaky.results[1] = check("b", "defended", { subject: o("allow", "allowed"), other_org: o("deny", "defended", { state_changed: true }) });
   assert.equal(unintendedChanges(leaky).length, 1);
   assert.equal(proveFixes(before, leaky, { ...ok, repeat: leaky })[0].outcome, "failed");
+});
+
+test("runs that did not start from a reset database, or rewrote the caller's own record, prove nothing", () => {
+  const good = fixed({ verdict: "defended", roles: { subject: o("allow", "allowed"), other_org: o("deny", "defended") } });
+  assert.equal(proveFixes(before, good, { ...ok, repeat: good })[0].outcome, "proven");
+  const unreset = { ...good, state_reset: "none" };
+  const p = proveFixes(before, unreset, { ...ok, repeat: unreset })[0];
+  assert.equal(p.conditions.find((c) => c.key === "isolation").state, "unverified");
+  assert.equal(p.outcome, "unverified");
+  const own = fixed({ verdict: "review", roles: { subject: o("allow", "allowed"), other_org: o("deny", "review", { own_changed: true }) } });
+  const q = proveFixes(before, own, { ...ok, repeat: own })[0];
+  assert.equal(q.conditions.find((c) => c.key === "data").state, "fail");
+  assert.notEqual(q.outcome, "proven");
+});
+
+test("no observed impact is not yet an authorization refusal", () => {
+  const quiet = fixed({ verdict: "defended", roles: { subject: o("allow", "allowed"), other_org: { expect: "deny", status: 400, verdict: "unaffected", state_changed: false, own_changed: false } } });
+  const p = proveFixes(before, quiet, { ...ok, repeat: quiet })[0];
+  assert.equal(p.conditions.find((c) => c.key === "blocked").state, "unverified");
+  assert.match(p.conditions.find((c) => c.key === "blocked").detail, /認可による拒否かは未確認/);
+  assert.equal(p.outcome, "unverified");
 });

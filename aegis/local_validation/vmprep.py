@@ -212,22 +212,135 @@ def init_endpoints(target: str, spec: dict, dyn: Path) -> list[str]:
     return called
 
 
-def prepare(slot: str) -> dict:
-    base = Path.home() / "slots" / slot
-    dyn = base / "dyn"
+def _as_pg() -> list[str]:
+    return ["runuser", "-u", "postgres", "--"] if ROOT else ["sudo", "-u", "postgres"]
+
+
+def _sqlite_path(app: dict) -> Path | None:
+    for v in app.get("env", {}).values():
+        if isinstance(v, str) and v.startswith("sqlite:///"):
+            return Path(os.path.expanduser(v[len("sqlite:///"):]))
+    return None
+
+
+def check_identity(slot: str, app: dict, slots: Path | None = None) -> None:
+    """This slot's database and port belong to it alone: resetting or testing one copy can never touch another."""
+    slots = slots or Path.home() / "slots"
+    mine = (app.get("database"), app.get("db_name") or str(_sqlite_path(app) or ""), int(app["port"]))
+    for other in sorted(slots.glob("*/dyn/app.json")):
+        if other.parent.parent.name == slot:
+            continue
+        try:
+            o = json.loads(other.read_text())
+        except (OSError, ValueError):
+            continue
+        if int(o.get("port", -1)) == mine[2]:
+            raise SystemExit(f"slot {other.parent.parent.name} uses the same port")
+        theirs = o.get("db_name") or str(_sqlite_path(o) or "")
+        if mine[1] and o.get("database") == mine[0] and theirs and os.path.expanduser(theirs) == os.path.expanduser(mine[1]):
+            raise SystemExit(f"slot {other.parent.parent.name} uses the same database")
+
+
+def snapshots_supported(app: dict) -> bool:
+    return app.get("database") == "postgres" or _sqlite_path(app) is not None
+
+
+def fresh_database(app: dict) -> None:
+    """An empty database for code started for the first time (no state from earlier code or runs)."""
+    if app["database"] == "postgres":
+        name = app["db_name"]
+        _run([*_as_pg(), "dropdb", "--if-exists", name])
+        _run([*_as_pg(), "createdb", "-O", "vulnix", name])
+    elif _sqlite_path(app) and _sqlite_path(app).exists():
+        _sqlite_path(app).unlink()
+
+
+def save_snapshot(app: dict, dyn: Path, name: str) -> bool:
+    """The test database as it is now, kept so every request can start from exactly this state."""
+    out = dyn / f"db-{name}.snapshot"
+    if app["database"] == "postgres":
+        with open(out, "wb") as f:
+            try:
+                r = subprocess.run([*_as_pg(), "pg_dump", "-Fc", app["db_name"]], stdout=f, stderr=subprocess.DEVNULL,
+                                   stdin=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                r = None
+        if r is None or r.returncode != 0 or out.stat().st_size == 0:
+            out.unlink(missing_ok=True)  # never a partial snapshot to reset to
+            return False
+        return True
+    db = _sqlite_path(app)
+    if db and db.exists():
+        import sqlite3
+        src, dst = sqlite3.connect(db), sqlite3.connect(out)
+        try:
+            src.backup(dst)
+        finally:
+            src.close(), dst.close()
+        return True
+    out.unlink(missing_ok=True)
+    return False
+
+
+def restore_snapshot(app: dict, dyn: Path, name: str) -> bool:
+    snap = dyn / f"db-{name}.snapshot"
+    if not snap.exists():
+        return False
+    if app["database"] == "postgres":
+        with open(snap, "rb") as f:
+            r = subprocess.run([*_as_pg(), "pg_restore", "--clean", "--if-exists", "--single-transaction", "-d", app["db_name"]],
+                               stdin=f, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        return r.returncode == 0
+    db = _sqlite_path(app)
+    if db:
+        import sqlite3
+        src, dst = sqlite3.connect(snap), sqlite3.connect(db)
+        try:
+            src.backup(dst)
+        finally:
+            src.close(), dst.close()
+        return True
+    return False
+
+
+def load_app(dyn: Path) -> dict:
     app = json.loads((dyn / "app.json").read_text())
     app["cwd"], app["venv"] = os.path.expanduser(app["cwd"]), os.path.expanduser(app["venv"])
     app["env"] = {k: os.path.expanduser(v) if v.startswith("~/") else v.replace("sqlite:///~/", f"sqlite:///{Path.home()}/") for k, v in app["env"].items()}
+    return app
+
+
+def reset(dyn: str) -> bool:
+    """For the runner: put the test database back to the state right after the synthetic data was created."""
+    d = Path(dyn)
+    return restore_snapshot(load_app(d), d, "seeded")
+
+
+def prepare(slot: str) -> dict:
+    base = Path.home() / "slots" / slot
+    dyn = base / "dyn"
+    app = load_app(dyn)
     t0 = time.time()
+    check_identity(slot, app)
     isolate()
     database(app, dyn)
     root = app["cwd"]
     # the same digest the runner checks (same prefix), so "the running app was started from this code" holds
     now = attest.source_manifest(root, app.get("source_prefix", ""))["sha256"]
     running = dyn / "running-source"
+    base = f"base-{now[:16]}"
     restarted = False
-    if not _up(app["port"]) or (running.read_text().strip() if running.exists() else "") != now:
+    if _up(app["port"]) and (running.read_text().strip() if running.exists() else "") == now and snapshots_supported(app) \
+            and (dyn / f"db-{base}.snapshot").exists() and not restore_snapshot(app, dyn, base):
+        (dyn / f"db-{base}.snapshot").unlink()  # the clean state could not be restored: start over from an empty database
+    if not _up(app["port"]) or (running.read_text().strip() if running.exists() else "") != now \
+            or (snapshots_supported(app) and not (dyn / f"db-{base}.snapshot").exists()):
+        # new code (or no clean state recorded for it): an empty database, nothing left from earlier code or runs
         stop_app(dyn)
+        fresh_database(app)
+        (dyn / "initialized").unlink(missing_ok=True)
+        for old in dyn.glob("db-*.snapshot"):
+            old.unlink()
         start_app(app, dyn)
         restarted = True
     running.write_text(now)
@@ -235,7 +348,12 @@ def prepare(slot: str) -> dict:
     where, spec = autoplan.discover(target)
     if spec is None:
         raise SystemExit("the application serves no API description (OpenAPI) at the usual paths")
-    inits = init_endpoints(target, spec, dyn)
+    if restarted:
+        inits = init_endpoints(target, spec, dyn)
+        clean = save_snapshot(app, dyn, base)
+    else:
+        # every run starts from the same clean state of this code (restored just above), not from earlier runs
+        inits, clean = [], snapshots_supported(app)
     args = ["--target", target, "--out-dir", str(dyn), "--openapi", where, "--title", f"{slot} (isolated copy) A2B"]
     if (dyn / "hints.json").exists():  # what static analysis found in the code (role names)
         args += ["--hints", str(dyn / "hints.json")]
@@ -250,7 +368,10 @@ def prepare(slot: str) -> dict:
     with contextlib.redirect_stdout(buf):
         autoplan.main(args)
     summary = json.loads(buf.getvalue().strip().splitlines()[-1])
-    return {"restarted": restarted, "init_endpoints": inits, "seconds": round(time.time() - t0, 1), **summary}
+    (dyn / "db-seeded.snapshot").unlink(missing_ok=True)
+    seeded = clean and save_snapshot(app, dyn, "seeded")  # no reset point unless the run started from the clean state
+    return {"restarted": restarted, "init_endpoints": inits, "seconds": round(time.time() - t0, 1),
+            "state_reset": "snapshot" if clean and seeded else "unavailable", **summary}
 
 
 def main(argv: list[str] | None = None) -> None:

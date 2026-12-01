@@ -13,6 +13,7 @@ which source folder. Requests only carry digests and identifiers.
 from __future__ import annotations
 
 import json
+import sys
 import os
 import re
 import shlex
@@ -60,6 +61,14 @@ def load_environments(path: Path) -> dict[str, dict[str, dict]]:
             raise ValueError("bad environment id or prefix")
         if not re.fullmatch(r"[A-Za-z0-9_./~ -]{0,200}", e["prepare"]):
             raise ValueError("unsafe prepare command")
+        # the reset before each run must prepare this environment's own slot (never another copy's)
+        slots = {m.group(1) for k in ("plan", "source", "seed", "tokens") for m in [re.search(r"/slots/([^/]+)/", str(e[k]))] if m}
+        named = re.findall(r"--slot\s+(\S+)", e["prepare"])
+        if named and (len(named) != 1 or slots != {named[0]}):
+            # e.g. a fixed copy registered before its reset was retargeted: never used (it would reset another copy),
+            # and the other environments still load
+            print(f"runtime validation: environment {e['id']} skipped: its reset prepares another slot", file=sys.stderr)
+            continue
         out.setdefault(e["org"], {})[e["id"]] = e
     return out
 
@@ -193,6 +202,11 @@ class RuntimeValidationControl:
             d["base"] = {"sha256": base["sha256"], "files": base["files"], "prefix": env["source_prefix"]}
             d["patch"] = patch
             d["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
+            # the copy must hold exactly the original code plus this patch (recomputed from the original's files)
+            patched = extra.get("patched")
+            if not (isinstance(patched, dict) and patched.get("sha256") == d["source"]["sha256"]):
+                raise ValueError("修正案を適用したコピーのコードが、元のコードに修正案を適用したものと一致しません")
+            d["patched_sha256"] = patched["sha256"]
         self.described[env_id] = d
         return d
 
@@ -368,7 +382,9 @@ class RuntimeValidationControl:
             if c is None:
                 continue
             roles = {}
-            for role, expect in c["expect"].items():
+            # allowed callers first: a refused caller's validation-style answer counts as a refusal only next to the
+            # owner's identical request that worked (its change observed)
+            for role, expect in sorted(c["expect"].items(), key=lambda kv: kv[1] != "allow"):
                 o = (r.get("roles") or {}).get(role) or {}
                 status = o.get("status") if isinstance(o.get("status"), int) else None
                 seen, changed = o.get("marker_seen") is True, o.get("state_changed") if o.get("state_changed") in (True, False) else None
@@ -377,12 +393,16 @@ class RuntimeValidationControl:
                 ghost = (o.get("same_as_missing") is True and c["method"] == "GET" and expect == "deny" and bool(c["params"])
                          and status is not None and 200 <= status < 300 and isinstance(o.get("missing_sha256"), str)
                          and o.get("missing_sha256") == o.get("body_sha256") and own.get("body_sha256") not in (None, o.get("missing_sha256")))
+                own_changed = o.get("own_changed") if o.get("own_changed") in (True, False) else None
+                owner_ok = any(v["expect"] == "allow" and v["verdict"] == assertions.ALLOWED and v["state_changed"] is True for v in roles.values())
                 v = assertions.role_verdict(expect, role, status, seen, c["allow_proof"], changed, secret, c.get("exposure"),
-                                            c.get("declared_auth", False), ghost)
+                                            c.get("declared_auth", False), ghost, own_changed, owner_ok and c["method"] not in ("GET", "HEAD"))
                 if c.get("state") and changed is None and not (seen or secret):  # the database effect was not observed
                     v = assertions.BASELINE_FAILED if expect == "allow" else (v if v == assertions.EXPLOITED else assertions.INCONCLUSIVE)
                 roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed,
-                               **({"same_as_missing": True} if ghost else {}), "verdict": v}
+                               **({"same_as_missing": True} if ghost else {}),
+                               **({"own_changed": own_changed} if own_changed is not None else {}),
+                               **({"reset": o["reset"]} if o.get("reset") in (True, False) else {}), "verdict": v}
             verdict = assertions.check_verdict({k: v["verdict"] for k, v in roles.items()})
             if verdict == assertions.CHECK_DEFENDED and not isolated:
                 verdict = assertions.CHECK_UNVERIFIED
@@ -397,7 +417,8 @@ class RuntimeValidationControl:
         summary = {}
         for r in results:
             summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
-        return {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": str(raw.get("plan_sha256", ""))[:64], "report_sha256": str(raw.get("report_sha256", ""))[:64],
+        return {"kind": "vulnix.runtime_a2b.v1", "state_reset": raw.get("state_reset") if raw.get("state_reset") in ("snapshot", "none") else "none",
+                "plan_sha256": str(raw.get("plan_sha256", ""))[:64], "report_sha256": str(raw.get("report_sha256", ""))[:64],
                 "target": plan["target"], "environment": plan["environment"], "finished_at": str(raw.get("finished_at", ""))[:40],
                 "attestation": {"ok": isolated, "egress": {"ok": (att.get("egress") or {}).get("ok") is True},
                                 "application": {"ok": (att.get("application") or {}).get("ok") is True,
@@ -449,7 +470,7 @@ class RuntimeValidationControl:
                       f"set -a && . {env['tokens']} && set +a && "
                       f"python3 -m aegis.local_validation.runner {env['plan']} --approve {job['plan_sha256']} --source {env['source']} "
                       f"--source-prefix '{env['source_prefix']}' --seed {env['seed']} --stop-file {stop} "
-                      f"--running-source {env['seed'].rsplit('/', 1)[0]}/running-source --out {tmp} > /dev/null; head -c {MAX_OUTPUT} {tmp}; rm -f {tmp} {stop}")
+                      f"--running-source {env['seed'].rsplit('/', 1)[0]}/running-source --reset-dyn {env['seed'].rsplit('/', 1)[0]} --out {tmp} > /dev/null; head -c {MAX_OUTPUT} {tmp}; rm -f {tmp} {stop}")
             with svc._lock:
                 permit()
                 proc = self.spawn(env["vm"], script)

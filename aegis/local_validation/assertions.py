@@ -10,6 +10,7 @@ NOT_A_DENIAL = {407, 408, 429}
 
 # per role
 ALLOWED, BASELINE_FAILED = "allowed", "baseline_failed"
+VALIDATION = (400, 409, 422)
 DEFENDED, EXPLOITED, REVIEW, INCONCLUSIVE = "defended", "exploited", "review", "inconclusive"
 # a refused role's request succeeded, but no protected data / record change was observed: unauthorised success, not a proven leak
 SUCCEEDED = "succeeded"
@@ -23,7 +24,8 @@ CHECK_SUCCEEDED = "unauthorized_success"
 
 def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, allow_proof: str = "marker",
                  state_changed: bool | None = None, secret_seen: bool = False, exposure: str | None = None,
-                 declared_auth: bool = False, same_as_missing: bool = False) -> str:
+                 declared_auth: bool = False, same_as_missing: bool = False, own_changed: bool | None = None,
+                 owner_changed_same_request: bool = False) -> str:
     """state_changed: whether the test database record changed during this request (None: no probe).
     secret_seen: the subject's synthetic password (a secret no other caller may ever receive) was in the response.
     exposure "identity": the marker sits in the account's own identity data (its e-mail address). Who may see that
@@ -54,6 +56,14 @@ def role_verdict(expect: str, role: str, status: int | None, marker_seen: bool, 
         return INCONCLUSIVE
     if marker_seen or state_changed:
         return EXPLOITED
+    if own_changed:
+        # the subject's record was spared but the request changed the caller's own record instead (a fix that writes
+        # to "the signed-in user" whatever the request named): not a clean refusal
+        return REVIEW
+    if status in VALIDATION and state_changed is False and owner_changed_same_request and own_changed is False:
+        # a validation-style answer while the very same request worked for the owner and nothing changed (neither the
+        # subject's record nor the caller's own): no impact observed - but not shown to be an authorization refusal
+        return UNAFFECTED
     if status is None:
         return INCONCLUSIVE
     if status in NOT_A_DENIAL or status >= 500:

@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .control import ssh_command
@@ -54,25 +55,24 @@ def describe(finding: dict, check: dict | None) -> str:
     who = "a signed-in ordinary account" if attackers == ["subject"] else "another signed-in account" if "other_org" in attackers else "an unauthenticated caller"
     if kind == "privilege_escalation":
         return (f"{method} {path}: {who} raised its own privilege (request fields: {', '.join(body) or 'none'}), and the new privilege was read "
-                "back. Expected: an ordinary account cannot change privileges; only an already privileged caller may, and the request "
-                "is refused with HTTP 403 otherwise.")
+                "back. Expected: an ordinary account's request changes no privilege; an already privileged caller can still do this.")
     if kind == "account_takeover":
         return (f"{method} {path}: {who} changed the password of an account that is not its own, and the new password logged in. "
-                "Expected: only the account itself can change its password (refuse others with HTTP 403).")
+                "Expected: only the account itself can change its password; another caller's request changes nothing.")
     if finding["id"].startswith("account.update"):
         return (f"{method} {path}: {who} changed a different account by naming it in the request body (fields: {', '.join(body)}); the change "
-                "was read back as that account. Expected: the account to change is the signed-in caller itself (never chosen from the body), "
-                "or the request is refused with HTTP 403.")
+                "was read back as that account. Expected: a caller can change only its own account; a request naming another account "
+                "changes nothing (neither that account nor the caller's own), and the account's own update keeps working.")
     if kind in ("object_ownership", "tenant_isolation"):
         verb = {"GET": "read", "DELETE": "deleted", "POST": "wrote into"}.get(method, "changed")
         return (f"{method} {path}: {who} {verb} a record owned by a different account (the owner's synthetic data was observed). "
-                "Expected: only the record's owner may do this; others get HTTP 404 without revealing the record.")
+                "Expected: only the record's owner may do this; another caller neither sees nor changes the record (not even that it exists).")
     if kind == "information_exposure":
         return (f"{method} {path}: {who} received another account's private data in the response. Expected: the response contains only "
                 "data the caller may see (never passwords or secrets); private fields are removed.")
     if kind in ("authentication", "function_level"):
         return (f"{method} {path}: {who} called a protected route successfully. Expected: the route requires the right sign-in / role and "
-                "refuses others (401 without sign-in, 403 without the role).")
+                "lets nobody else use it.")
     return f"{method} {path}: a refused caller succeeded. Expected: the caller's authorization is checked on the server."
 
 
@@ -107,6 +107,119 @@ def _describe_def(node: ast.AST, text_len: int = 160) -> str | None:
         sig = f"def {node.name}({ast.unparse(node.args)[:text_len]})" + (f" -> {ast.unparse(node.returns)[:60]}" if node.returns else "")
         return sig
     return None
+
+
+def _type_name(node: ast.AST) -> str:
+    """The base name of an annotation: models.User -> User, Optional[models.User] -> User, list[X] -> list."""
+    if isinstance(node, ast.Subscript):
+        outer = _type_name(node.value)
+        if outer == "Optional":
+            return _type_name(node.slice)
+        return outer
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return ast.unparse(node)
+
+
+def _depends_params(tree: ast.AST):
+    """(helper, declared type or None, source text) for every parameter that takes Depends(helper)."""
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        a = fn.args
+        pos = a.posonlyargs + a.args
+        pairs = list(zip(pos[len(pos) - len(a.defaults):], a.defaults)) + [(k, d) for k, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None]
+        pairs += [(p, None) for p in pos + a.kwonlyargs if p.annotation is not None]
+        for arg, default in pairs:
+            ann, dep = arg.annotation, default
+            if isinstance(ann, ast.Subscript) and _type_name(ann.value) == "Annotated" and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) > 1:
+                ann, dep = ann.slice.elts[0], ann.slice.elts[1]
+            elif default is None:
+                continue
+            if isinstance(dep, ast.Call) and _type_name(dep.func) == "Depends" and dep.args:
+                yield _type_name(dep.args[0]), (_type_name(ann) if ann is not None else None), ast.unparse(arg)
+
+
+def dependency_types(source: Path) -> dict[str, set[str]]:
+    """What each injected helper gives, as the project itself declares it (current_user: User = Depends(get_current_user))."""
+    out: dict[str, set[str]] = {}
+    for f in source.rglob("*.py"):
+        if any(part.startswith(".") or part in ("node_modules", "venv", ".venv", "tests", "test") for part in f.relative_to(source).parts):
+            continue
+        try:
+            tree = ast.parse(f.read_text(errors="replace"))
+        except (SyntaxError, OSError, ValueError):
+            continue
+        for helper, typ, _ in _depends_params(tree):
+            if typ:
+                out.setdefault(helper, set()).add(typ)
+    return out
+
+
+def wrong_dependency_types(fixed: str, original: str, types: dict[str, set[str]]) -> list[str]:
+    """Parameters the fix adds with a type the project never gives for that helper (a User declared as dict)."""
+    bad = []
+    for helper, typ, text in _depends_params(ast.parse(fixed)):
+        if typ and helper in types and typ not in types[helper] and text not in original:
+            bad.append(f"Depends({helper}) declared as {typ}; the project declares it as {', '.join(sorted(types[helper]))}")
+    return sorted(set(bad))
+
+
+def undefined_names(fixed: str, original: str) -> list[str]:
+    """Names the fix reads that nothing in the file defines or imports (a NameError when the app loads or runs)."""
+    import builtins
+    tree = ast.parse(fixed)
+    bound = set(dir(builtins))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
+            return []
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            bound |= {(a.asname or a.name).split(".")[0] for a in n.names}
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(n.name)
+        elif isinstance(n, ast.arg):
+            bound.add(n.arg)
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            bound.add(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            bound.add(n.name)
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            bound.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            bound.add(n.rest)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            bound |= set(n.names)
+    try:
+        before = {n.id for n in ast.walk(ast.parse(original)) if isinstance(n, ast.Name)}
+    except SyntaxError:
+        before = set()
+    return sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} - bound - before)
+
+
+def privileged_note(source: Path, check: dict | None) -> str:
+    """When the test expects the privileged account to keep this operation: which account and role that is, read from
+    the app's own start-up code (never its password)."""
+    if not check or (check.get("expect") or {}).get("admin") != "allow":
+        return ""
+    from .envbuild import hardcoded_credentials
+    acct = next((a for a in hardcoded_credentials(source) if a["privileged"]), None)
+    if not acct:
+        return ""
+    return (f"In the test, the caller that must still succeed ('admin') is the application's own privileged account "
+            f"'{acct['username']}' with role {acct['role']} (created at {acct['file']}:{acct['line']}). It must keep this ability.")
+
+
+def _status_tuples(code: str) -> set[str]:
+    out = set()
+    for n in ast.walk(ast.parse(code)):
+        if isinstance(n, ast.Return) and isinstance(n.value, ast.Tuple) and len(n.value.elts) == 2:
+            last = n.value.elts[1]
+            if (isinstance(last, ast.Constant) and isinstance(last.value, int) and 400 <= last.value < 600) or \
+                    (isinstance(last, ast.Attribute) and last.attr.startswith("HTTP_")):
+                out.add(ast.unparse(n))
+    return out
 
 
 def code_context(source: Path, file: Path) -> list[str]:
@@ -147,26 +260,67 @@ def code_context(source: Path, file: Path) -> list[str]:
             if d and AUTHZ.search(getattr(n, "name", "")) and d not in seen:
                 seen.add(d)
                 out.append(f"{d}    # in {f.relative_to(source)}")
-    return out[:90]
+    out = out[:80]
+    out += [f"Depends({h}) gives {' or '.join(sorted(t))} (as the project declares it)" for h, t in sorted(dependency_types(source).items())][:10]
+    return out
 
 
-def prompt(rel: str, code: str, line: int, what: str, context: list[str] | None = None) -> str:
+def tracebacks(log: str, rel: str, limit: int = 14) -> list[str]:
+    """The last stack trace in the isolated copy's application log that passes through the given file."""
+    blocks = re.split(r"(?=^Traceback \(most recent call last\):)", log, flags=re.M)
+    for b in reversed(blocks):
+        if b.startswith("Traceback") and ("/" + rel) in b:
+            lines = [ln for ln in b.splitlines() if ln.strip()]
+            end = next((i for i, ln in enumerate(lines) if re.match(r"^[A-Za-z_.]*(Error|Exception)\b", ln)), len(lines) - 1)
+            keep, frame_ok = [], False
+            for ln in lines[1:end]:  # each frame is a "File ..." line and its code line: kept or dropped together
+                if ln.lstrip().startswith("File "):
+                    frame_ok = "/site-packages/" not in ln and "/lib/python" not in ln
+                    if frame_ok:
+                        keep.append(ln)
+                elif frame_ok:
+                    keep.append(ln)
+            keep.append(lines[end])
+            return [ln[:200] for ln in keep][-limit:]
+    return []
+
+
+def feedback_for(proof: dict, log: str, rel: str, previous: str) -> str:
+    """What the isolated copy measured about a previous fix, for the next attempt."""
+    parts = ["A previous fix was applied to an isolated copy and the same tests were run again. It did not pass:"]
+    parts += [f"- {x}" for x in proof.get("failed", [])[:8]]
+    tb = tracebacks(log, rel)
+    if tb:
+        parts += ["The application log of that copy shows:", *tb]
+    if previous:
+        parts += ["The previous fix was:", "```diff", previous[:4000], "```"]
+    parts.append("Write a fix that blocks the attack AND keeps the legitimate uses working, without server errors.")
+    return "\n".join(parts)
+
+
+def prompt(rel: str, code: str, line: int, what: str, context: list[str] | None = None, feedback: str = "") -> str:
     ctx = ("\nNames that exist in this code base (collected from the code; use only these, or names already in the file):\n"
            + "\n".join(f"- {c}" for c in context) + "\n") if context else ""
     return (f"You fix one authorization vulnerability in a Python web API. An isolated runtime test proved it.\n\n"
             f"Finding: {what}\nFile: {rel} (the handler starts near line {line})\n\n```python\n{code}\n```\n{ctx}\n"
+            + (f"{feedback}\n\n" if feedback else "") +
             "Rules: change only this file; use only names already imported or defined in it (or standard FastAPI/Flask features); "
-            "keep everything unrelated unchanged; do not remove the route.\n"
+            "keep everything unrelated unchanged; do not remove the route; keep every legitimate use the code and its comments "
+            "describe (for example which roles may still do this) working - refusing everyone is not a fix. A caller who may "
+            "not do this must change nothing: neither the record the request names nor the caller's own record.\n"
             "Answer with ONLY the complete corrected file in one ```python block, nothing else.\n/no_think")
 
 
-def ask(host: str, model: str, text: str, timeout: float = 900) -> str:
+def ask(host: str, model: str, text: str, timeout: float = 1800) -> str:
     user, _, h = host.partition("@")
     req = json.dumps({"model": model, "prompt": text, "stream": False, "options": {"num_gpu": 0, "temperature": 0, "num_ctx": 8192}})
-    p = subprocess.run([*ssh_command(user, h), "curl -s -m 880 http://127.0.0.1:11434/api/generate -d @-"], input=req,
-                       capture_output=True, text=True, timeout=timeout)
+    for _ in range(2):  # one reconnect: a dropped connection is the machine, not the answer
+        p = subprocess.run([*ssh_command(user, h), "curl -s -m 1780 http://127.0.0.1:11434/api/generate -d @-"], input=req,
+                           capture_output=True, text=True, timeout=timeout)
+        if p.returncode not in (255, 7, 52, 56):  # retry only a dropped connection, never a slow answer (28)
+            break
     if p.returncode != 0:
-        raise RuntimeError("the local model could not be reached")
+        raise RuntimeError(f"the local model could not be reached (exit {p.returncode}{', curl timed out' if p.returncode == 28 else ''})")
     try:
         return json.loads(p.stdout).get("response", "")
     except ValueError:
@@ -219,81 +373,179 @@ def accept(original: str, answer: str, route_line: str) -> str | None:
         return None
     if route_line.strip() not in fixed:
         return None
+    if re.search(r"^\s*(from|import) fastapi", original, re.M) and _status_tuples(fixed) - _status_tuples(original):
+        return None  # FastAPI sends (body, 403) as a 200 list: the refusal would not be one
     changed = [ln for ln in difflib.unified_diff(original.splitlines(), fixed.splitlines(), lineterm="", n=0) if ln[:1] in "+-" and ln[:3] not in ("+++", "---")]
     if not changed or len(changed) > MAX_CHANGED_LINES:
         return None
     return fixed
 
 
-def propose(source: Path, result: dict, plan: dict, host: str, model: str = DEFAULT_MODEL, log=print) -> tuple[str, list[dict]]:
-    """A unified diff for the exploited findings of one run, and a record of each attempt (kept, never dropped)."""
+PROMPT_VERSION = "fixgen-2026-12-01.1"  # the rules and prompt an evaluation ran with; changed only as a new version
+
+
+def propose_each(source: Path, result: dict, plan: dict, host: str, model: str = DEFAULT_MODEL, log=print,
+                 feedback: dict | None = None, keep: dict | None = None) -> tuple[dict[str, str], list[dict]]:
+    """One patch per exploited finding, each made from the original code (never on top of another fix), so each can
+    be proven on its own isolated copy. keep: {finding id: its earlier patch} for fixes already proven."""
     checks = {c["id"]: c for c in plan.get("checks", [])}
-    files: dict[Path, str] = {}
+    patches: dict[str, str] = {}
     record = []
     members = class_members(source)
+    dep_types = dependency_types(source)
     for f in result.get("results", []):
         if f.get("verdict") != "exploited":
             continue
+        if f["id"] in (keep or {}):
+            patches[f["id"]] = keep[f["id"]]
+            record.append({"id": f["id"], "status": "kept", "reason": "its earlier fix was proven in the isolated copy", "prompt_version": PROMPT_VERSION})
+            continue
         where = locate(source, f["method"], f["path"])
         if not where:
-            record.append({"id": f["id"], "status": "not located", "reason": "the route handler was not found in the code"})
+            record.append({"id": f["id"], "status": "not located", "reason": "the route handler was not found in the code", "prompt_version": PROMPT_VERSION})
             continue
         path, line = where
         rel = str(path.relative_to(source))
-        current = files.get(path) or path.read_text(errors="replace")
+        current = path.read_text(errors="replace")
         if len(current) > MAX_FILE:
-            record.append({"id": f["id"], "status": "skipped", "reason": "file too large"})
+            record.append({"id": f["id"], "status": "skipped", "reason": "file too large", "prompt_version": PROMPT_VERSION})
             continue
         route_line = current.splitlines()[line - 1]
-        text = prompt(rel, current, line, describe(f, checks.get(f["id"])), code_context(source, path))
-        fixed, why = None, "the answer did not pass the checks (one file, compiles, route kept, small)"
+        what = " ".join(x for x in (describe(f, checks.get(f["id"])), privileged_note(source, checks.get(f["id"]))) if x)
+        text = prompt(rel, current, line, what, code_context(source, path), (feedback or {}).get(f["id"], ""))
+        fixed, why, infra, attempts = None, "the answer did not pass the checks (one file, compiles, route kept, small)", False, 0
+        t0 = time.time()
         for attempt in range(2):  # one retry, told what was wrong
             log(f"asking the local model about {f['method']} {f['path']} ({rel}:{line}), attempt {attempt + 1}")
             try:
                 answer = ask(host, model, text)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
-                why = str(e)
+                why, infra = str(e), True  # the machine, not the answer: reported apart (still a fix not produced)
                 break
             fixed = accept(current, answer, route_line)
             unknown = unknown_members(fixed, current, members) if fixed else []
+            mistyped = wrong_dependency_types(fixed, current, dep_types) if fixed else []
+            mistyped += [f"{n} is used but never imported or defined" for n in (undefined_names(fixed, current) if fixed else [])]
             attempts = attempt + 1
-            if fixed and not unknown:
+            if fixed and not unknown and not mistyped:
                 break
+            if mistyped:
+                why = f"the answer would fail when it runs: {'; '.join(mistyped)}"
+                text = text.replace("\n/no_think", f"\nA previous answer was wrong: {'; '.join(mistyped)}. Import what you use and use the types the project uses.\n/no_think")
             if unknown:
                 why = f"the answer uses names the code does not define: {', '.join(unknown)}"
                 hint = "; ".join(f"{u.split('.')[0]} defines: {', '.join(sorted(members[u.split('.')[0]]))}" for u in unknown)
                 text = text.replace("\n/no_think", f"\nA previous answer used {', '.join(unknown)}, which do not exist ({hint}). Use only existing names.\n/no_think")
             fixed = None
+        seconds = round(time.time() - t0)
         if not fixed:
-            record.append({"id": f["id"], "status": "rejected", "reason": why, "file": rel, "line": line})
+            record.append({"id": f["id"], "status": "unavailable" if infra else "rejected", "reason": why, "file": rel, "line": line,
+                           "seconds": seconds, "prompt_version": PROMPT_VERSION})
             continue
-        files[path] = fixed
-        record.append({"id": f["id"], "status": "proposed", "file": rel, "line": line, "model": model, "attempts": attempts})
-    diff = ""
-    for path, fixed in files.items():
-        rel = str(path.relative_to(source))
-        diff += "".join(difflib.unified_diff(path.read_text(errors="replace").splitlines(True), fixed.splitlines(True), f"a/{rel}", f"b/{rel}"))
+        patches[f["id"]] = "".join(difflib.unified_diff(current.splitlines(True), fixed.splitlines(True), f"a/{rel}", f"b/{rel}"))
+        record.append({"id": f["id"], "status": "proposed", "file": rel, "line": line, "model": model, "attempts": attempts,
+                       "seconds": seconds, "prompt_version": PROMPT_VERSION})
+    return patches, record
+
+
+def combine(source: Path, patches: dict[str, str]) -> tuple[str, list[str]]:
+    """The proven fixes together, as one diff against the original (applied to a temporary copy of the files they
+    touch; the original is never written). A patch that no longer applies on top of the others is reported, never forced."""
+    import shutil
+    import tempfile
+    rels = sorted({r for p in patches.values() for r in re.findall(r"^\+\+\+ b/(\S+)$", p, re.M)})
+    if any(".." in r or r.startswith("/") for r in rels):
+        raise ValueError("a patch names a path outside the project")
+    conflicts = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for r in rels:
+            (Path(tmp) / r).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / r, Path(tmp) / r)
+        for pid in sorted(patches):
+            dry = subprocess.run(["patch", "-p1", "-d", tmp, "--batch", "--forward", "--dry-run", "--silent"],
+                                 input=patches[pid], text=True, capture_output=True)
+            if dry.returncode != 0:
+                conflicts.append(pid)
+                continue
+            subprocess.run(["patch", "-p1", "-d", tmp, "--batch", "--forward", "--silent"], input=patches[pid], text=True,
+                           capture_output=True, check=True)
+        diff = "".join("".join(difflib.unified_diff((source / r).read_text(errors="replace").splitlines(True),
+                                                    (Path(tmp) / r).read_text(errors="replace").splitlines(True), f"a/{r}", f"b/{r}"))
+                       for r in rels)
+    return diff, conflicts
+
+
+def propose(source: Path, result: dict, plan: dict, host: str, model: str = DEFAULT_MODEL, log=print,
+            feedback: dict | None = None, keep: dict | None = None) -> tuple[str, list[dict]]:
+    """All of one run's fixes as one diff (each made from the original code; see propose_each)."""
+    patches, record = propose_each(source, result, plan, host, model, log, feedback, keep)
+    diff, conflicts = combine(source, patches)
+    for r in record:
+        if r["id"] in conflicts:
+            r["combined"] = False
     return diff, record
+
+
+def _safe_id(fid: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.{}-]{1,120}", fid):
+        raise ValueError(f"unexpected finding id: {fid!r}")
+    return fid.replace("{", "").replace("}", "")
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", required=True, help="the project folder the run verified (read only)")
-    ap.add_argument("--result", required=True, help="runtime result JSON (vulnix.runtime_a2b.v1)")
-    ap.add_argument("--plan", required=True, help="the plan JSON of that run")
-    ap.add_argument("--host", required=True, help="registered managed machine running Ollama, user@host")
+    ap.add_argument("--result", help="runtime result JSON (vulnix.runtime_a2b.v1)")
+    ap.add_argument("--plan", help="the plan JSON of that run")
+    ap.add_argument("--host", help="registered managed machine running Ollama, user@host")
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", required=True, help="the combined diff; each finding's own patch goes to <out>.d/<finding>.patch")
+    ap.add_argument("--previous", help="folder of an earlier attempt's per-finding patches (<finding>.patch)")
+    ap.add_argument("--proof", help="their proof results (JSON with 'proofs'): proven ones are kept, failed ones regenerated with the evidence")
+    ap.add_argument("--app-log", help="the isolated copy's application log (stack traces)")
+    ap.add_argument("--combine", nargs="+", metavar="PATCH", help="instead of generating: combine these proven per-finding patches")
     a = ap.parse_args(argv)
+    source = Path(a.source).expanduser().resolve()
+    if a.combine:
+        diff, conflicts = combine(source, {Path(p).stem: Path(p).read_text() for p in a.combine})
+        Path(a.out).write_text(diff)
+        print(json.dumps({"combined": sorted(Path(p).stem for p in a.combine if Path(p).stem not in conflicts), "conflicts": conflicts}))
+        return
+    if not (a.result and a.plan and a.host):
+        ap.error("--result, --plan and --host are needed to generate fixes")
     with open(a.result, encoding="utf-8") as f:
         result = json.load(f)
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
-    diff, record = propose(Path(a.source).expanduser().resolve(), result.get("result", result), plan, a.host, a.model,
-                           log=lambda m: print(m, file=sys.stderr))
-    Path(a.out).write_text(diff)
-    Path(a.out).with_suffix(".json").write_text(json.dumps({"model": a.model, "findings": record}, ensure_ascii=False, indent=1))
-    print(json.dumps({"files": diff.count("\n+++ ") + diff.startswith("--- "), "findings": record}, ensure_ascii=False))
+    result = result.get("result", result)
+    feedback, keep = None, None
+    if a.proof:
+        prev = Path(a.previous) if a.previous else None
+        logtext = Path(a.app_log).read_text(errors="replace") if a.app_log else ""
+        feedback, keep = {}, {}
+        for p in json.loads(Path(a.proof).read_text()).get("proofs", []):
+            own = prev / f"{_safe_id(p['id'])}.patch" if prev else None
+            text = own.read_text() if own and own.exists() else ""
+            if p.get("outcome") == "proven" and text:
+                keep[p["id"]] = text  # a proven fix is kept exactly as it was measured, not regenerated
+                continue
+            f = next((x for x in result.get("results", []) if x["id"] == p["id"]), None)
+            where = locate(source, f["method"], f["path"]) if f else None
+            rel = str(where[0].relative_to(source)) if where else ""
+            feedback[p["id"]] = feedback_for(p, logtext, rel, text)
+    patches, record = propose_each(source, result, plan, a.host, a.model, log=lambda m: print(m, file=sys.stderr), feedback=feedback, keep=keep)
+    out = Path(a.out)
+    folder = out.with_name(out.name + ".d")
+    folder.mkdir(exist_ok=True)
+    for old in folder.glob("*.patch"):
+        old.unlink()
+    for fid, text in patches.items():
+        (folder / f"{_safe_id(fid)}.patch").write_text(text)
+    diff, conflicts = combine(source, patches)
+    out.write_text(diff)
+    out.with_suffix(".json").write_text(json.dumps({"model": a.model, "prompt_version": PROMPT_VERSION, "findings": record,
+                                                     "conflicts": conflicts}, ensure_ascii=False, indent=1))
+    print(json.dumps({"patches": sorted(patches), "conflicts": conflicts, "findings": record}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

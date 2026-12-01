@@ -59,12 +59,104 @@ class FixGen(unittest.TestCase):
         self.assertIn("(module models) class Role(str, enum.Enum): STAFF='Staff', USER='User'", ctx)
         self.assertIn("def require_role(*roles)", ctx)
 
+    def test_dependency_types_come_from_how_the_project_declares_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "auth.py").write_text("async def get_current_user(token):\n    return lookup(token)\n")
+            Path(d, "profile.py").write_text("from typing import Annotated\nfrom fastapi import Depends\nfrom auth import get_current_user\n"
+                                             "async def me(current_user: Annotated[User, Depends(get_current_user)]):\n    return current_user\n"
+                                             "def other(user: User = Depends(get_current_user)):\n    return user\n")
+            types = fixgen.dependency_types(Path(d))
+            self.assertEqual(types, {"get_current_user": {"User"}})
+            ctx = "\n".join(fixgen.code_context(Path(d), Path(d, "profile.py")))
+        self.assertIn("Depends(get_current_user) gives User", ctx)
+        bad = "def h(order_id, current_user: dict = Depends(get_current_user)):\n    return current_user['id']\n"
+        self.assertEqual(fixgen.wrong_dependency_types(bad, "", types), ["Depends(get_current_user) declared as dict; the project declares it as User"])
+        good = "def h(order_id, current_user: Annotated[User, Depends(get_current_user)]):\n    return current_user.id\n"
+        self.assertEqual(fixgen.wrong_dependency_types(good, "", types), [])
+        self.assertEqual(fixgen.wrong_dependency_types("def h(u=Depends(get_current_user)):\n    return u\n", "", types), [])  # untyped: no claim
+
+    def test_names_nothing_defines_are_caught(self):
+        original = "from fastapi import Depends\nfrom auth import get_current_user\ndef h(x, u=Depends(get_current_user)):\n    return x\n"
+        fixed = "from fastapi import Depends\nfrom auth import get_current_user\ndef h(x, u: User = Depends(get_current_user)):\n    if u.id != x:\n        raise HTTPException(403)\n    return [y for y in range(x)]\n"
+        self.assertEqual(fixgen.undefined_names(fixed, original), ["HTTPException", "User"])
+        self.assertEqual(fixgen.undefined_names(original, original), [])
+        self.assertEqual(fixgen.undefined_names("from m import *\nprint(Anything)\n", ""), [])  # star import: no claim
+
+    def test_the_privileged_account_the_test_keeps_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "init.py").write_text("create(User(username='boss', password='pw', role=UserRole.EMPLOYEE))\n")
+            note = fixgen.privileged_note(Path(d), {"expect": {"subject": "deny", "admin": "allow"}})
+            self.assertIn("'boss' with role UserRole.EMPLOYEE", note)
+            self.assertNotIn("pw", note.replace("password", ""))
+            self.assertEqual(fixgen.privileged_note(Path(d), {"expect": {"subject": "deny"}}), "")
+
+    def test_a_proven_fix_is_kept_not_regenerated(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "roles.py").write_text(ORIGINAL)
+            result = {"results": [{"id": "role", "verdict": "exploited", "method": "PUT", "path": "/users/update_role"}]}
+            asked = []
+            orig, fixgen.ask = fixgen.ask, lambda *a, **k: asked.append(a) or ""
+            try:
+                diff, record = fixgen.propose(Path(d), result, {"checks": []}, "u@h", log=lambda m: None, keep={"role": "roles.py"})
+            finally:
+                fixgen.ask = orig
+        self.assertEqual((diff, asked, record[0]["status"]), ("", [], "kept"))
+
+    def test_each_finding_gets_its_own_patch_from_the_original_code(self):
+        two = ORIGINAL + '\n\n@router.put("/users/other")\nasync def other(user, current_user=Depends(object)):\n    return user\n'
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "roles.py").write_text(two)
+            result = {"results": [{"id": "a", "kind": "object_ownership", "verdict": "exploited", "method": "PUT", "path": "/users/update_role"},
+                                  {"id": "b", "kind": "object_ownership", "verdict": "exploited", "method": "PUT", "path": "/users/other"}]}
+            answers = iter([two.replace("    db_user =", "    check(current_user)\n    db_user ="),
+                            two.replace("    return user\n", "    check(current_user)\n    return user\n")])
+            orig, fixgen.ask = fixgen.ask, lambda *a, **k: "```python\n" + next(answers) + "```"
+            orig_u, fixgen.undefined_names = fixgen.undefined_names, lambda *a: []
+            try:
+                patches, record = fixgen.propose_each(Path(d), result, {"checks": []}, "u@h", log=lambda m: None)
+            finally:
+                fixgen.ask, fixgen.undefined_names = orig, orig_u
+            self.assertEqual(sorted(patches), ["a", "b"])
+            self.assertNotIn("return user\n+", patches["a"])  # a's patch holds only a's change
+            for pid in ("a", "b"):  # each applies to the untouched original on its own
+                self.assertIsNotNone(fixgen.combine(Path(d), {pid: patches[pid]})[0])
+            both, conflicts = fixgen.combine(Path(d), patches)
+            self.assertEqual(conflicts, [])
+            self.assertEqual(both.count("+    check(current_user)"), 2)
+            clash = patches["a"].replace("check(current_user)", "deny(current_user)")
+            _, conflicts = fixgen.combine(Path(d), {"a": patches["a"], "a2": clash})
+            self.assertEqual(conflicts, ["a2"])  # a second change to the same lines is reported, never forced
+            self.assertEqual(Path(d, "roles.py").read_text(), two)  # the original is never written
+            self.assertTrue(record[0]["prompt_version"])
+
+    def test_status_tuples_are_rejected_where_the_framework_ignores_them(self):
+        route = '@router.put("/users/update_role")'
+        tuple_fix = ORIGINAL.replace("    db_user =", "    if user.username != current_user.username:\n        return {'error': 'Forbidden'}, 403\n    db_user =")
+        self.assertIsNone(fixgen.accept(ORIGINAL, f"```python\n{tuple_fix}```", route))  # FastAPI answers 200 with a list
+        flask = ORIGINAL.replace("from fastapi import APIRouter, Depends", "from flask import Blueprint")
+        self.assertIsNotNone(fixgen.accept(flask, "```python\n" + tuple_fix.replace("from fastapi import APIRouter, Depends", "from flask import Blueprint") + "```", route))
+
+    def test_runtime_evidence_for_the_next_attempt(self):
+        log = ("INFO ok\nTraceback (most recent call last):\n  File \"/x/site-packages/fastapi/routing.py\", line 1, in run\n"
+               "  File \"/root/app/apis/orders/get.py\", line 20, in get_order\n    if order.user_id != auth.id:\n"
+               "AttributeError: 'bool' object has no attribute 'id'\nINFO next\n")
+        tb = fixgen.tracebacks(log, "apis/orders/get.py")
+        self.assertIn("AttributeError: 'bool' object has no attribute 'id'", tb)
+        self.assertFalse(any("site-packages" in ln for ln in tb))
+        text = fixgen.feedback_for({"failed": ["正規の操作を維持: 本人：失敗（応答 500）"]}, log, "apis/orders/get.py", "-a\n+b")
+        self.assertIn("応答 500", text)
+        self.assertIn("```diff", text)
+
     def test_the_prompt_describes_the_measurement_not_the_app(self):
         f = {"id": "account.privilege.users.update_role", "kind": "privilege_escalation", "method": "PUT", "path": "/users/update_role",
              "roles": {"subject": {"expect": "deny", "verdict": "exploited"}}}
         text = fixgen.describe(f, {"body": {"username": "x", "role": "Employee"}})
         self.assertIn("raised its own privilege", text)
         self.assertIn("role, username", text)
+        rules = fixgen.prompt("a.py", "x = 1\n", 1, text)
+        self.assertIn("refusing everyone is not a fix", rules)
+        self.assertIn("neither the record the request names nor the caller's own record", rules)  # the outcome, not a status code
+        self.assertNotIn("403", rules)
 
 
 class FixedCopyRegistry(unittest.TestCase):
@@ -85,6 +177,21 @@ class FixedCopyRegistry(unittest.TestCase):
                     {**self.BASE, "id": "x", "other": 1}):
             with self.assertRaises(ValueError):
                 self._load([bad])
+
+    def test_a_fixed_copy_resets_its_own_slot_never_the_original(self):
+        from aegis.local_validation.envbuild import fix_entry
+        orig = {**self.BASE, "id": "dvra", "plan": "~/slots/dvra/dyn/plan.json", "source": "~/slots/dvra/app/app",
+                "seed": "~/slots/dvra/dyn/seed.json", "tokens": "~/slots/dvra/dyn/tokens.env",
+                "prepare": "python3 -m aegis.local_validation.vmprep prepare --slot dvra"}
+        e = fix_entry(orig, "dvra", "/tmp/fix.patch")
+        self.assertEqual(e["prepare"], "python3 -m aegis.local_validation.vmprep prepare --slot dvra-fix")
+        self.assertEqual((e["id"], e["plan"], e["base_source"]), ("dvra-fix", "~/slots/dvra-fix/dyn/plan.json", "~/slots/dvra/app/app"))
+        self.assertNotIn("/slots/dvra/", " ".join(str(e[k]) for k in ("plan", "source", "seed", "tokens", "prepare")))
+        # an entry that would reset the original instead is never loaded; the others still are
+        self.assertEqual(sorted(self._load([orig, {**e, "prepare": orig["prepare"]}])["default"]), ["dvra"])
+        self.assertIn("dvra-fix", self._load([e])["default"])
+        with self.assertRaises(ValueError):  # a prepare command that does not name the slot cannot be retargeted safely
+            fix_entry({**orig, "prepare": "make reset"}, "dvra", "/tmp/fix.patch")
 
 
 if __name__ == "__main__":

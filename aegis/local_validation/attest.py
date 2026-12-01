@@ -192,9 +192,30 @@ def file_sha256(path: str | None) -> str | None:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def patched_manifest(base: str, prefix: str, patch: str) -> dict | None:
+    """The manifest the original code would have with the patch applied (computed on a temporary copy of its code
+    files; the original is never written), or None when the patch does not apply. The one definition of "the approved
+    code": the fixed copy, the approval and the comparison all use it."""
+    import shutil
+    import subprocess
+    import tempfile
+    root = Path(base)
+    with tempfile.TemporaryDirectory() as tmp:
+        for p in root.rglob("*"):
+            if p.is_file() and included(p.relative_to(root).parts):
+                (Path(tmp) / p.relative_to(root)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, Path(tmp) / p.relative_to(root))
+        r = subprocess.run(["patch", "-p1", "-d", tmp, "--batch", "--forward", "--silent"], input=patch, text=True, capture_output=True)
+        if r.returncode != 0:
+            return None
+        return source_manifest(tmp, prefix)
+
+
 def fix_info(base: str, prefix: str, patch: str) -> dict:
-    """For a copy of the code with a proposed fix: the manifest of the original code and the patch text."""
+    """For a copy of the code with a proposed fix: the manifest of the original code, the patch text, and the manifest
+    the original plus that patch must have."""
     import os
     with open(os.path.expanduser(patch), encoding="utf-8", errors="replace") as f:
         text = f.read(300000)
-    return {"base": source_manifest(os.path.expanduser(base), prefix), "patch": text}
+    base = os.path.expanduser(base)
+    return {"base": source_manifest(base, prefix), "patch": text, "patched": patched_manifest(base, prefix, text)}

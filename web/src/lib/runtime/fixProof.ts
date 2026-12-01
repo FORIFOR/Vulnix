@@ -4,9 +4,10 @@
  * nothing else in the plan may get worse, the API must keep its operations, the result must repeat, and the code
  * that ran must be the approved patch on the untouched original. Anything not measured is "unverified", never a pass.
  */
-export type Obs = { expect: "allow" | "deny"; status: number | null; verdict: string; state_changed?: boolean | null; marker_seen?: boolean };
+export type Obs = { expect: "allow" | "deny"; status: number | null; verdict: string; state_changed?: boolean | null; marker_seen?: boolean; own_changed?: boolean };
 export type Check = { id: string; kind: string; method: string; path: string; verdict: string; roles: Record<string, Obs> };
-export type Run = { results: Check[]; unplanned?: { method: string; path: string }[]; bindings?: { source?: { sha256: string } | null } };
+export type Run = { results: Check[]; unplanned?: { method: string; path: string }[]; bindings?: { source?: { sha256: string } | null };
+  state_reset?: "snapshot" | "none" };
 export type Condition = { key: string; label: string; state: "pass" | "fail" | "unverified"; detail: string };
 export type FindingProof = { id: string; method: string; path: string; conditions: Condition[]; proven: boolean; outcome: "proven" | "failed" | "unverified" };
 
@@ -39,8 +40,9 @@ export function newErrors(before: Run, after: Run): string[] {
 
 /** Records a refused caller changed anywhere in the fixed copy's run (the read-back saw a change). */
 export function unintendedChanges(after: Run): string[] {
-  return after.results.flatMap((a) => Object.entries(a.roles ?? {}).filter(([, o]) => o.expect === "deny" && o.state_changed === true)
-    .map(([role]) => `${a.method} ${a.path}（${role}）`));
+  // the subject's record changed, or the request rewrote the refused caller's own record instead
+  return after.results.flatMap((a) => Object.entries(a.roles ?? {}).filter(([, o]) => o.expect === "deny" && (o.state_changed === true || o.own_changed === true))
+    .map(([role, o]) => `${a.method} ${a.path}（${role}${o.own_changed ? "：自分の記録が変更された" : ""}）`));
 }
 
 export function proveFixes(before: Run, after: Run, opts: { repeat?: Run | null; originalUnchanged?: boolean | null; approvedSource?: string | null }): FindingProof[] {
@@ -59,8 +61,11 @@ export function proveFixes(before: Run, after: Run, opts: { repeat?: Run | null;
     else {
       const bad = attackRoles(a).filter(([, o]) => o.verdict === "exploited" || o.verdict === "succeeded");
       const unk = attackRoles(a).filter(([, o]) => !["defended", "unaffected", "exploited", "succeeded"].includes(o.verdict));
-      conds.push({ key: "blocked", label: "不正な操作の阻止", state: bad.length ? FAIL : unk.length || a.verdict !== "defended" ? UNV : PASS,
+      // no observed impact (a 2xx that changed nothing, or a validation-style 4xx) is not yet an authorization refusal
+      const noImpact = attackRoles(a).filter(([, o]) => o.verdict === "unaffected");
+      conds.push({ key: "blocked", label: "不正な操作の阻止", state: bad.length ? FAIL : unk.length || noImpact.length || a.verdict !== "defended" ? UNV : PASS,
         detail: bad.length ? `修正後も ${bad.map(([r]) => r).join("・")} の操作が成立` : unk.length ? "一部の呼び出し元を判定できなかった"
+          : noImpact.length ? `${noImpact.map(([r, o]) => `${r}（応答 ${o.status ?? "なし"}）`).join("・")}：影響は観測されなかったが、認可による拒否かは未確認`
           : attackRoles(a).map(([r, o]) => `${r}：応答 ${o.status ?? "なし"}・${o.state_changed === false ? "状態の変化なし" : "データなし"}`).join(" ／ ") });
     }
     const legit = a ? legitRoles(a) : [];
@@ -76,6 +81,12 @@ export function proveFixes(before: Run, after: Run, opts: { repeat?: Run | null;
     conds.push({ key: "api", label: "API互換性", state: sameOps ? PASS : FAIL, detail: sameOps ? `API操作 ${ops(after).size}件が修正前と同一` : "API操作の一覧が修正前と異なる" });
     conds.push({ key: "repeat", label: "再現性", state: !again ? UNV : again.get(b.id)?.verdict === a?.verdict ? PASS : FAIL,
       detail: !again ? "修正後の実行は1回のみ（もう一度実行すると確認できる）" : `修正後の2回の実行で同じ判定（${again.get(b.id)?.verdict ?? "なし"}）` });
+    const runs = [before, after, ...(opts.repeat ? [opts.repeat] : [])];
+    const reset = runs.every((r) => r.state_reset === "snapshot");
+    conds.push({ key: "isolation", label: "検証間の状態汚染なし", state: reset && opts.repeat ? PASS : UNV,
+      detail: !reset ? "データベースを初期状態に戻したことを確認できない実行がある（初期化できない環境では修正実証済みと判定しない）"
+        : !opts.repeat ? "再実行の結果がないため未確認"
+        : "各実行は同じコードの初期状態から開始し、変更操作は呼び出し元ごとに合成データ作成直後の状態へ戻して測定" });
     conds.push({ key: "original", label: "元のソースコードの保護", state: opts.originalUnchanged == null ? UNV : opts.originalUnchanged ? PASS : FAIL,
       detail: opts.originalUnchanged ? "選択したフォルダのコードは修正前の検証時と同一（修正は隔離環境のコピーだけに適用）" : opts.originalUnchanged === false ? "選択したフォルダのコードが変わっている" : "未確認" });
     conds.push({ key: "approved", label: "承認した差分と実行した差分の一致", state: !opts.approvedSource || !executed ? UNV : opts.approvedSource === executed ? PASS : FAIL,

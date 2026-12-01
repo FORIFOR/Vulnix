@@ -220,3 +220,37 @@ class StorageStub(unittest.TestCase):
             opener.open(urllib.request.Request(u + "/storage/v1/b/b/o/a", method="DELETE"))
         self.assertEqual(e.exception.code, 404)
         e.exception.close()
+
+
+class StateIsolation(unittest.TestCase):
+    """Each copy owns its database and port; every caller of a change starts from the seeded snapshot."""
+
+    def test_two_slots_never_share_a_database_or_port(self):
+        from aegis.local_validation import vmprep
+        with tempfile.TemporaryDirectory() as d:
+            for name, port, db in (("app", 8000, "vx_app"), ("app-fix", 8010, "vx_app_fix")):
+                Path(d, name, "dyn").mkdir(parents=True)
+                Path(d, name, "dyn", "app.json").write_text(json.dumps({"database": "postgres", "db_name": db, "port": port, "env": {}}))
+            vmprep.check_identity("app-fix", {"database": "postgres", "db_name": "vx_app_fix", "port": 8010, "env": {}}, Path(d))
+            with self.assertRaises(SystemExit):  # the copy pointing at the original's database
+                vmprep.check_identity("app-fix", {"database": "postgres", "db_name": "vx_app", "port": 8010, "env": {}}, Path(d))
+            with self.assertRaises(SystemExit):
+                vmprep.check_identity("app-fix", {"database": "postgres", "db_name": "vx_app_fix", "port": 8000, "env": {}}, Path(d))
+
+    def test_sqlite_snapshot_restores_the_seeded_state(self):
+        import sqlite3
+
+        from aegis.local_validation import vmprep
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d, "app.db")
+            app = {"database": "sqlite", "env": {"DATABASE_URL": f"sqlite:///{db}"}}
+            c = sqlite3.connect(db); c.execute("create table u(role text)"); c.execute("insert into u values('Customer')"); c.commit()
+            self.assertTrue(vmprep.snapshots_supported(app))
+            self.assertTrue(vmprep.save_snapshot(app, Path(d), "seeded"))
+            c.execute("update u set role='Employee'"); c.commit(); c.close()
+            self.assertTrue(vmprep.restore_snapshot(app, Path(d), "seeded"))
+            c = sqlite3.connect(db)
+            self.assertEqual(c.execute("select role from u").fetchall(), [("Customer",)])
+            c.close()
+            self.assertFalse(vmprep.restore_snapshot(app, Path(d), "missing"))
+            self.assertFalse(vmprep.snapshots_supported({"database": "firebase", "env": {}}))

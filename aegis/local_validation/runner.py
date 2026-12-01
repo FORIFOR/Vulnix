@@ -112,10 +112,8 @@ def _find(obj, field: str, depth: int = 0):
     return False, None
 
 
-def _login_probe(opener, state: dict, timeout: float, target: str) -> str:
-    """Log in with the synthetic credentials: "token" when the application issued one (a 200 with an error message is
-    not a login), else "refused:<status>". With "me"/"field": "granted" / "not-granted" for the account's privilege,
-    "unreadable" when the field could not be read."""
+def _login(opener, state: dict, timeout: float, target: str) -> tuple[str | None, int | None]:
+    """Log in with the synthetic credentials: (token or None, status); status None when the app was unreachable."""
     from urllib.parse import urlencode
     form = state.get("form")
     data = urlencode(state["fields"]).encode() if form else json.dumps(state["fields"]).encode()
@@ -131,20 +129,36 @@ def _login_probe(opener, state: dict, timeout: float, target: str) -> str:
         finally:
             e.close()
     except (urllib.error.URLError, socket.timeout, OSError):
-        return "unreachable"
+        return None, None
     try:
         token = _token(json.loads(body)) if 200 <= status < 300 else None
     except ValueError:
         token = None
-    if "field" not in state:
-        return "token" if token else f"refused:{status}"
+    return token, status
+
+
+def _privilege_field(opener, state: dict, timeout: float, target: str) -> tuple[bool, object]:
+    """(found, value) of the account's privilege field, read back as the account itself."""
+    token, _ = _login(opener, state, timeout, target)
     if not token:
-        return "unreadable"
+        return False, None
     st, me, _ = _request(opener, target, {"path": state["me"], "params": {}, "body": None, "method": "GET"}, token, timeout)
     try:
-        found, value = _find(json.loads(me), state["field"]) if st and 200 <= st < 300 else (False, None)
+        return _find(json.loads(me), state["field"]) if st and 200 <= st < 300 else (False, None)
     except ValueError:
-        found, value = False, None
+        return False, None
+
+
+def _login_probe(opener, state: dict, timeout: float, target: str) -> str:
+    """Log in with the synthetic credentials: "token" when the application issued one (a 200 with an error message is
+    not a login), else "refused:<status>". With "me"/"field": "granted" / "not-granted" for the account's privilege,
+    "unreadable" when the field could not be read."""
+    if "field" not in state:
+        token, status = _login(opener, state, timeout, target)
+        if status is None:
+            return "unreachable"
+        return "token" if token else f"refused:{status}"
+    found, value = _privilege_field(opener, state, timeout, target)
     if not found:
         return "unreadable"
     if "value" in state:  # a named role (e.g. "Employee"): granted when the account now holds exactly that role
@@ -208,7 +222,9 @@ def _probe(opener, state: dict | None, timeout: float, target: str = "", tokens:
 
 
 def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dict | None = None, bindings: dict | None = None,
-        stop_file: str | None = None, refs: dict | None = None) -> dict:
+        stop_file: str | None = None, refs: dict | None = None, reset=None) -> dict:
+    """reset: returns True after putting the test database back to the state right after seeding (a snapshot); called
+    before every caller of a change, so each starts from the same state and one caller's change cannot affect another."""
     opener = _opener()
     stopped = lambda: bool(stop_file) and os.path.exists(stop_file)
     tokens = {r: (env.get(s["token_env"]) if s else None) for r, s in plan["roles"].items()}
@@ -239,6 +255,10 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
         reads = check["method"] in ("GET", "HEAD")
         order = sorted(check["expect"].items(), key=lambda kv: (kv[1] != "allow") if reads else (kv[1] == "allow"))
         base_check = check
+        start_value = None  # a privilege check: the field's value before anyone called, to undo an earlier caller's change
+        if privilege and isinstance(check.get("state"), dict) and "field" in check["state"]:
+            found, v = _privilege_field(opener, check["state"], timeout, plan["target"])
+            start_value = v if found and isinstance(v, (str, int, bool)) else None
         for role, expect in order:
             if stopped():
                 raise SystemExit("stopped")
@@ -255,9 +275,40 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
                 roles[role] = {"expect": expect, "status": None, "marker_seen": False, "verdict": assertions.INCONCLUSIVE, "note": "test credential not provided"}
                 continue
             # a privilege check's account does not exist before the request: only the state after it is read
+            was_reset = None
+            if reset is not None and not reads:
+                try:
+                    was_reset = bool(reset())
+                except Exception:  # noqa: BLE001 - a failed reset is recorded, the request is not made
+                    was_reset = False
+                if not was_reset:
+                    roles[role] = {"expect": expect, "status": None, "marker_seen": False, "reset": False,
+                                   "verdict": assertions.INCONCLUSIVE if expect == "deny" else assertions.BASELINE_FAILED,
+                                   "note": "the test database could not be put back to its starting state"}
+                    continue
             before = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
+            restored = False
+            field = (check.get("state") or {}).get("field") if privilege else None
+            if privilege and expect == "allow" and before == "granted" and start_value is not None \
+                    and isinstance(check.get("body"), dict) and field in check["body"]:
+                # an earlier (refused) caller's change left the privilege granted: the allowed caller first sets it
+                # back to the starting value through the same operation, so its own change is observable again;
+                # if that does not work the probe still reads "granted" and nothing is concluded
+                _request(opener, plan["target"], {**check, "body": {**check["body"], field: start_value}}, tokens.get(role), timeout)
+                before, restored = _probe(opener, check.get("state"), timeout, plan["target"], tokens), True
+            # the caller's own record of the same kind (e.g. its own profile), read as the caller before and after:
+            # a request that spares the subject but rewrites the caller's own record is not a clean refusal
+            st0 = check.get("state") if isinstance(check.get("state"), dict) else {}
+            self_state = ({**st0, "as": role} if not reads and expect == "deny" and role != "anonymous" and tokens.get(role)
+                          and "path" in st0 and "{" not in st0["path"] and not st0.get("params") and st0.get("watch")
+                          and st0.get("as") != role else None)  # only a caller-relative route ("my profile") with a marker
+            own_before = _probe(opener, self_state, timeout, plan["target"], tokens) if self_state else None
             status, body, seconds = _request(opener, plan["target"], check, tokens.get(role), timeout)
             after = _probe(opener, check.get("state"), timeout, plan["target"], tokens)
+            own_after = _probe(opener, self_state, timeout, plan["target"], tokens) if self_state else None
+            own_changed = None
+            if self_state and isinstance(own_before, str) and isinstance(own_after, str) and own_before[:1] == "2" and own_after[:1] == "2":
+                own_changed = own_before != own_after
             if privilege:
                 # the account may not exist yet (sign-up: "unreadable" before); one that already held the privilege
                 # proves nothing
@@ -292,10 +343,21 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
             roles[role] = {"expect": expect, "status": status, "marker_seen": seen, "secret_seen": secret, "state_changed": changed, "bytes": len(body),
                            **({"same_as_missing": missing_same, "missing_sha256": ghost_sha} if missing_same is not None else {}),
                            "body_sha256": hashlib.sha256(body).hexdigest(), "seconds": round(seconds, 3),
+                           **({"restored_before": True} if restored else {}), **({"reset": True} if was_reset else {}),
+                           **({"own_changed": own_changed} if own_changed is not None else {}),
                            # a change whose effect on the test database could not be read proves nothing either way
                            "verdict": (assertions.BASELINE_FAILED if expect == "allow" else assertions.INCONCLUSIVE) if probe_failed and not (seen or secret)
                            else assertions.role_verdict(expect, role, status, seen, check["allow_proof"], changed, secret,
-                                                        check.get("exposure"), check.get("declared_auth", False), bool(missing_same))}
+                                                        check.get("exposure"), check.get("declared_auth", False), bool(missing_same),
+                                                        own_changed)}
+        # refused callers go first, so whether the owner's identical request worked is only known now
+        if any(v["expect"] == "allow" and v["verdict"] == assertions.ALLOWED and v.get("state_changed") is True for v in roles.values()):
+            for role, v in roles.items():
+                if v["expect"] == "deny" and v["verdict"] == assertions.REVIEW:
+                    v["verdict"] = assertions.role_verdict("deny", role, v["status"], v["marker_seen"], check["allow_proof"],
+                                                           v["state_changed"], v.get("secret_seen", False), check.get("exposure"),
+                                                           check.get("declared_auth", False), bool(v.get("same_as_missing")),
+                                                           v.get("own_changed"), True)
         verdict = assertions.check_verdict({r: v["verdict"] for r, v in roles.items()})
         # a defence can only be confirmed in an environment confirmed as isolated
         if verdict == assertions.CHECK_DEFENDED and not isolated:
@@ -319,7 +381,7 @@ def run(plan: dict, env: dict[str, str], timeout: float = 15.0, attestation: dic
     summary = {}
     for r in results:
         summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
-    report = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(plan), "target": plan["target"], "environment": plan["environment"],
+    report = {"kind": "vulnix.runtime_a2b.v1", "state_reset": "snapshot" if reset is not None else "none", "plan_sha256": digest(plan), "target": plan["target"], "environment": plan["environment"],
               "attestation": attestation or {"ok": False, "reason": "not checked"},
               "bindings": {**(bindings or {}), "plan_sha256": digest(plan),
                            "attestation_sha256": hashlib.sha256(json.dumps(attestation or {}, sort_keys=True).encode()).hexdigest()},
@@ -339,6 +401,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--seed", help="synthetic data description file, hashed into the evidence")
     ap.add_argument("--stop-file", help="stop before the next request as soon as this file exists")
     ap.add_argument("--running-source", help="file holding the source digest the running application was started from")
+    ap.add_argument("--reset-dyn", help="the environment's prepared folder: the test database is put back to its seeded "
+                    "snapshot before every caller of a change")
     args = ap.parse_args(argv)
     try:
         with open(args.plan, encoding="utf-8") as f:
@@ -375,7 +439,15 @@ def main(argv: list[str] | None = None) -> None:
         except (OSError, ValueError):
             refs = {}
     try:
-        report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings, stop_file=args.stop_file, refs=refs)
+        reset = None
+        if args.reset_dyn:
+            from pathlib import Path
+
+            from . import vmprep
+            # only with the snapshot taken right after this run's seeding; otherwise recorded as "none" in the report
+            if vmprep.snapshots_supported(vmprep.load_app(Path(args.reset_dyn))) and (Path(args.reset_dyn) / "db-seeded.snapshot").exists():
+                reset = lambda: vmprep.reset(args.reset_dyn)  # noqa: E731
+        report = run(plan, dict(os.environ), attestation=attestation, bindings=bindings, stop_file=args.stop_file, refs=refs, reset=reset)
     except SystemExit:
         print(json.dumps({"kind": "vulnix.runtime_a2b.v1", "stopped": True}))
         sys.exit(3)

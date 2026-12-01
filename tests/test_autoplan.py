@@ -313,6 +313,8 @@ def accounts_app(vuln: bool):
                 who, b = self._who(), self._body()
                 if not who:
                     return self._send(401, {})
+                if not vuln and b.get("username") not in (None, who):
+                    return self._send(403, {})  # another account named: refused (writing the caller's own is tested separately)
                 target = b.get("username") if vuln else who
                 if target not in users:
                     return self._send(404, {})
@@ -496,6 +498,136 @@ class AccountChecks(unittest.TestCase):
         self.assertEqual((fixed["kind"], len(fixed["color"]), fixed["title"]), ("session", 7, autoplan.marker("x")))
         self.assertNotIn("junk", fixed)
         self.assertIsNone(autoplan._repair({}, schema, body, {"detail": "nope"}, "m"))
+
+    def test_the_allowed_callers_change_stays_observable_after_an_escalation(self):
+        def app(vuln):
+            roles = {"sub": "Customer", "adm": "Employee"}
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def _send(self, code, obj):
+                    b = json.dumps(obj).encode()
+                    self.send_response(code); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                def _who(self):
+                    return self.headers.get("Authorization", "").replace("Bearer ", "") or None
+                def do_GET(self):
+                    who = self._who()
+                    return self._send(200, {"username": who, "role": roles[who]}) if who in roles else self._send(401, {})
+                def do_POST(self):
+                    form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                    return self._send(200, {"access_token": form["username"][0]})
+                def do_PUT(self):
+                    who, body = self._who(), json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if who not in roles or (not vuln and roles[who] != "Employee"):
+                        return self._send(403, {})
+                    roles[body["username"]] = body["role"]
+                    return self._send(200, {})
+            return H
+        def go(vuln):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), app(vuln))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.shutdown)
+            plan = validate({"version": 1, "target": f"http://127.0.0.1:{srv.server_address[1]}",
+                             "roles": {"subject": {"token_env": "VULNIX_TEST_TOKEN_S"}, "admin": {"token_env": "VULNIX_TEST_TOKEN_A"}},
+                             "checks": [{"id": "role", "kind": "privilege_escalation", "method": "PUT", "path": "/users/update_role",
+                                         "disposable": True, "allow_proof": "privilege", "expect": {"subject": "deny", "admin": "allow"},
+                                         "body": {"username": "sub", "role": "Employee"},
+                                         "state": {"login": "/token", "form": True, "fields": {"username": "sub", "password": "p"},
+                                                   "me": "/profile", "field": "role", "value": "Employee"}}]})
+            return run(plan, {"VULNIX_TEST_TOKEN_S": "sub", "VULNIX_TEST_TOKEN_A": "adm"}, attestation={"ok": True})["results"][0]
+        r = go(True)
+        self.assertEqual(r["roles"]["subject"]["verdict"], assertions.EXPLOITED)
+        self.assertEqual(r["roles"]["admin"]["verdict"], assertions.ALLOWED)  # restored first, then observed
+        self.assertTrue(r["roles"]["admin"]["restored_before"])
+        r = go(False)
+        self.assertEqual((r["verdict"], r["roles"]["admin"]["verdict"]), (assertions.CHECK_DEFENDED, assertions.ALLOWED))
+        self.assertNotIn("restored_before", r["roles"]["admin"])
+
+    def test_every_caller_of_a_change_starts_from_the_same_database_state(self):
+        state = {"role": "Customer"}
+        resets = []
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _send(self, code, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(code); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            def do_GET(self):
+                return self._send(200, {"role": state["role"]})
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                return self._send(200, {"access_token": "t"})
+            def do_PUT(self):
+                state["role"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["role"]
+                return self._send(200, {})
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        plan = validate({"version": 1, "target": f"http://127.0.0.1:{srv.server_address[1]}",
+                         "roles": {"subject": {"token_env": "VULNIX_TEST_TOKEN_S"}, "admin": {"token_env": "VULNIX_TEST_TOKEN_A"}},
+                         "checks": [{"id": "role", "kind": "privilege_escalation", "method": "PUT", "path": "/r", "disposable": True,
+                                     "allow_proof": "privilege", "expect": {"subject": "deny", "admin": "allow"}, "body": {"role": "Employee"},
+                                     "state": {"login": "/token", "form": True, "fields": {"username": "s", "password": "p"},
+                                               "me": "/me", "field": "role", "value": "Employee"}}]})
+        def reset():
+            resets.append(state["role"]); state["role"] = "Customer"; return True
+        rep = run(plan, {"VULNIX_TEST_TOKEN_S": "s", "VULNIX_TEST_TOKEN_A": "a"}, attestation={"ok": True}, reset=reset)
+        r = rep["results"][0]
+        self.assertEqual(resets, ["Customer", "Employee"])  # the admin started from the state before the escalation
+        self.assertEqual((r["roles"]["subject"]["verdict"], r["roles"]["admin"]["verdict"]), (assertions.EXPLOITED, assertions.ALLOWED))
+        self.assertTrue(r["roles"]["admin"]["reset"])
+        self.assertNotIn("restored_before", r["roles"]["admin"])  # no API undo needed
+        self.assertEqual(rep["state_reset"], "snapshot")
+        rep = run(plan, {"VULNIX_TEST_TOKEN_S": "s", "VULNIX_TEST_TOKEN_A": "a"}, attestation={"ok": True}, reset=lambda: False)
+        self.assertEqual(rep["results"][0]["verdict"], assertions.CHECK_UNVERIFIED)  # an unknown starting state proves nothing
+
+    def test_a_refusal_is_judged_by_who_calls_and_what_changed_not_by_the_status(self):
+        def go(mode):
+            prof = {"sub": "", "att": ""}
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def _send(self, code, obj):
+                    b = json.dumps(obj).encode()
+                    self.send_response(code); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                def do_GET(self):
+                    who = self.headers.get("Authorization", "").replace("Bearer ", "")
+                    return self._send(200, {"username": who, "bio": prof[who]})
+                def do_PUT(self):
+                    who = self.headers.get("Authorization", "").replace("Bearer ", "")
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if mode == "vulnerable":
+                        prof[body["username"]] = body["bio"]
+                    elif body["username"] != who:
+                        if mode == "taken":
+                            return self._send(400, {"detail": "Username already taken"})
+                        if mode == "writes_self":
+                            prof[who] = body["bio"]  # the named account is ignored: the caller's own profile changes
+                            return self._send(200, {})
+                        if mode == "everyone":
+                            return self._send(400, {})
+                    elif mode == "everyone":
+                        return self._send(400, {})
+                    else:
+                        prof[who] = body["bio"]
+                    return self._send(200, {})
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.shutdown)
+            w = autoplan.marker("w")
+            plan = validate({"version": 1, "target": f"http://127.0.0.1:{srv.server_address[1]}",
+                             "roles": {"subject": {"token_env": "VULNIX_TEST_TOKEN_S"}, "other_org": {"token_env": "VULNIX_TEST_TOKEN_O"}},
+                             "checks": [{"id": "p", "kind": "object_ownership", "method": "PUT", "path": "/profile", "allow_proof": "status", "disposable": True,
+                                         "expect": {"other_org": "deny", "subject": "allow"}, "body": {"username": "sub", "bio": w},
+                                         "state": {"path": "/profile", "params": {}, "as": "subject", "watch": w}}]})
+            return run(plan, {"VULNIX_TEST_TOKEN_S": "sub", "VULNIX_TEST_TOKEN_O": "att"}, attestation={"ok": True})["results"][0]
+        self.assertEqual(go("vulnerable")["verdict"], assertions.CHECK_EXPLOITED)
+        r = go("taken")  # 400 while the same request worked for the owner and nothing changed: no impact, not proven authorization
+        self.assertEqual((r["roles"]["other_org"]["verdict"], r["roles"]["other_org"]["own_changed"]), (assertions.UNAFFECTED, False))
+        r = go("writes_self")  # the subject was spared, but the attacker's own profile was rewritten
+        self.assertEqual((r["roles"]["other_org"]["verdict"], r["roles"]["other_org"]["own_changed"]), (assertions.REVIEW, True))
+        self.assertNotEqual(r["verdict"], assertions.CHECK_DEFENDED)
+        self.assertEqual(go("everyone")["verdict"], assertions.CHECK_UNVERIFIED)  # refusing the owner too is no fix
 
     def test_privilege_values_unknown_are_never_safe(self):
         from aegis.local_validation.runner import _privilege

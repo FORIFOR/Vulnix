@@ -212,6 +212,50 @@ class ReviewRegressions(unittest.TestCase):
         raw["attestation"] = {**good_att, "code_loaded": {"ok": False}}  # the app was started from other code
         self.assertEqual(c._accept(raw, {"environment": "e"})["results"][0]["verdict"], "unverified")
 
+    def test_a_fixed_copy_must_hold_exactly_the_original_plus_the_patch(self):
+        import tempfile
+        from pathlib import Path
+
+        from aegis.local_validation.attest import patched_manifest, source_manifest
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "base").mkdir(); Path(d, "base", "a.py").write_text("x = 1\n"); Path(d, "base", "b.py").write_text("y = 2\n")
+            patch = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 3\n"
+            Path(d, "fixed").mkdir(); Path(d, "fixed", "a.py").write_text("x = 3\n"); Path(d, "fixed", "b.py").write_text("y = 2\n")
+            self.assertEqual(patched_manifest(str(Path(d, "base")), "app/", patch)["sha256"], source_manifest(str(Path(d, "fixed")), "app/")["sha256"])
+            self.assertIsNone(patched_manifest(str(Path(d, "base")), "app/", patch.replace("x = 1", "z = 9")))  # does not apply
+            self.assertEqual(Path(d, "base", "a.py").read_text(), "x = 1\n")  # the original is never written
+        c, p = self.control()
+        c.environments["e"].update({"base_source": "~/base", "patch": "~/fix.patch"})
+        shown = json.dumps({"plan": p, "plan_sha256": "x"}) + "\n" + json.dumps({"sha256": "a" * 64, "files": 2, "prefix": "app/"})
+        info = lambda patched: json.dumps({"base": {"sha256": "b" * 64, "files": 2}, "patch": "--- a/a.py", "patched": patched})
+        c.shell = lambda vm, cmd, t=0: (0, info({"sha256": "a" * 64, "files": 2}) if "fix_info" in cmd else shown)
+        self.assertEqual(c.describe("e", refresh=True)["patched_sha256"], "a" * 64)
+        for bad in ({"sha256": "c" * 64, "files": 2}, None):  # other code than original + patch, or a patch that does not apply
+            c.shell = lambda vm, cmd, t=0, bad=bad: (0, info(bad) if "fix_info" in cmd else shown)
+            with self.assertRaises(ValueError):
+                c.describe("e", refresh=True)
+
+    def test_the_host_judges_a_validation_refusal_by_the_owner_and_the_callers_own_record(self):
+        from aegis.local_validation.plan import validate as v
+        c, _ = self.control()
+        p = v({"version": 1, "target": "http://127.0.0.1:8000", "roles": {"subject": {"token_env": "VULNIX_TEST_TOKEN_S"},
+               "other_org": {"token_env": "VULNIX_TEST_TOKEN_O"}},
+               "checks": [{"id": "p", "kind": "object_ownership", "method": "PUT", "path": "/profile", "allow_proof": "status", "disposable": True,
+                           "expect": {"other_org": "deny", "subject": "allow"}, "body": {"username": "s", "bio": "VULNIX-SYN-0123456789abcdef"},
+                           "state": {"path": "/profile", "params": {}, "as": "subject", "watch": "VULNIX-SYN-0123456789abcdef"}}]})
+        c.described["e"] = {"plan": p}
+        att = {"ok": True, "egress": {"ok": True}, "application": {"ok": True}, "code_loaded": {"ok": True}}
+        def verdict(owner_changed, own_changed):
+            raw = {"kind": "vulnix.runtime_a2b.v1", "plan_sha256": digest(p), "attestation": att, "state_reset": "snapshot", "results": [{"id": "p", "roles": {
+                "other_org": {"status": 400, "state_changed": False, "own_changed": own_changed},
+                "subject": {"status": 200, "state_changed": owner_changed}}}]}
+            out = c._accept(raw, {"environment": "e"})
+            self.assertEqual(out["state_reset"], "snapshot")
+            return out["results"][0]["verdict"]
+        self.assertEqual(verdict(True, False), "defended")  # check level: no impact next to a working owner
+        self.assertNotEqual(verdict(True, True), "defended")  # the caller's own record was rewritten instead
+        self.assertNotEqual(verdict(False, False), "defended")  # the owner's own change was not observed: nothing proves the 400
+
     def test_hostile_describe_output_and_unconfirmed_stops(self):
         c, p = self.control()
         for out in ("not json", json.dumps({"plan": {"version": 1, "target": "http://10.0.0.1:1"}, "plan_sha256": "x"}) + "\n{}",

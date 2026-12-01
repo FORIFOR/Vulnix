@@ -545,6 +545,14 @@ def fix_variant(source: str, patch_file: str, vm: str, slot: str, registry: str,
             raise BuildError(f"the environment's {r} is not the selected code")
         write_remote(vm, f"{cwd}/{r}", fixed[r])
     write_remote(vm, f"{fix}/dyn/fix.patch", patch)
+    # the copy now holds exactly the selected code plus this patch, by the same definition the approval uses
+    from .attest import patched_manifest
+    prefix = app.get("source_prefix", "")
+    expected = patched_manifest(str(src), prefix, patch)
+    there = sh(vm, f"cd ~/vx && python3 -c 'import sys; from aegis.local_validation.attest import source_manifest as m; "
+                   f"print(m(sys.argv[1], sys.argv[2])[\"sha256\"])' {cwd} '{prefix}'").strip()
+    if not expected or there != expected["sha256"]:
+        raise BuildError("the copy's code is not the selected code plus the patch")
     text = json.dumps(app).replace(f"/slots/{slot}/", f"/slots/{slot}-fix/")
     if app.get("db_name"):
         text = text.replace(app["db_name"], app["db_name"] + "_fix")
@@ -556,13 +564,28 @@ def fix_variant(source: str, patch_file: str, vm: str, slot: str, registry: str,
     orig = next((e for e in items if e["org"] == org and e["id"] == env_id), None)
     if not orig:
         raise BuildError("the original environment is not registered")
-    swap = lambda v: v.replace(f"/slots/{slot}/", f"/slots/{slot}-fix/")
-    register(registry, {**{k: orig[k] for k in ("org", "vm", "workdir", "source_prefix", "prepare")},
-                        "id": f"{env_id}-fix", "title": f"{orig['title']}＋修正案（隔離環境のコピーに適用）",
-                        "plan": swap(orig["plan"]), "source": swap(orig["source"]), "seed": swap(orig["seed"]), "tokens": swap(orig["tokens"]),
-                        "prepare": swap(orig["prepare"]) if orig.get("prepare") else orig["prepare"],
-                        "base_source": orig["source"], "patch": f"{fix}/dyn/fix.patch"})
+    try:
+        entry = fix_entry(orig, slot, f"{fix}/dyn/fix.patch")
+    except ValueError as e:
+        raise BuildError(str(e)) from None
+    register(registry, entry)
     return {"files": rels, "prepare": json.loads(out.strip().splitlines()[-1])}
+
+
+def fix_entry(orig: dict, slot: str, patch_path: str) -> dict:
+    """The fixed copy's registry entry: every path and the reset command point at its own slot, so each run starts
+    from a freshly prepared copy (as the original's runs do) and never resets the original instead."""
+    swap = lambda v: v.replace(f"/slots/{slot}/", f"/slots/{slot}-fix/")
+    prepare = orig.get("prepare") or ""
+    if prepare:
+        retargeted, n = re.subn(rf"(--slot\s+){re.escape(slot)}(?=\s|$)", rf"\g<1>{slot}-fix", prepare)
+        if n != 1:
+            raise ValueError("the original's prepare command does not name its slot; the copy's reset cannot be derived")
+        prepare = retargeted
+    return {**{k: orig[k] for k in ("org", "vm", "workdir", "source_prefix")},
+            "id": f"{orig['id']}-fix", "title": f"{orig['title']}＋修正案（隔離環境のコピーに適用）",
+            "plan": swap(orig["plan"]), "source": swap(orig["source"]), "seed": swap(orig["seed"]), "tokens": swap(orig["tokens"]),
+            "prepare": prepare, "base_source": orig["source"], "patch": patch_path}
 
 
 def register(registry: str, entry: dict) -> None:
